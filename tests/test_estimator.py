@@ -72,6 +72,14 @@ def test_tuning(model, sims, validation):
     assert est.params_["k"] == est.trials_.loc[0, "k"]
 
 
+def test_tuning_sklearn_regressor_keeps_types(model, sims):
+    from sklearn.tree import DecisionTreeRegressor
+
+    space = {"max_depth": [3, None], "min_samples_leaf": [5, 20]}
+    est = sl.Estimator(model, DecisionTreeRegressor(), tune={"space": space, "n_trials": 4}).fit(sims=sims)
+    assert est.params_["max_depth"] in (3, None) and isinstance(est.params_["min_samples_leaf"], int)
+
+
 def test_save_and_load(model, sims, tmp_path):
     est = sl.Estimator(model, "rf", FAST["rf"]).fit(sims=sims)
     est.save(tmp_path / "est.pkl")

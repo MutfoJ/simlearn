@@ -35,7 +35,7 @@ def tune(X, Y, learner, params=None, *, space=None, n_trials=20, search="random"
         rows.append({"trial": trial, **candidate, "rmse_unit": float(np.sqrt(np.concatenate(sq_errors).mean())),
                      "seconds": timer.seconds})
     trials = pd.DataFrame(rows).sort_values("rmse_unit", ignore_index=True)
-    best = {k: _plain(trials.loc[0, k]) for k in candidates[0]}
+    best = candidates[int(trials.loc[0, "trial"])]  # original values: a frame turns [4, None] into floats
     return {**(params or {}), **best}, trials
 
 
