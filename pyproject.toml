@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simlearn"
+version = "0.2.0"
+description = "Simulation-based learned estimation of structural models"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Dragos Florin Vasile" }, { name = "Alan Wong" }]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "pandas>=2.0",
+  "scikit-learn>=1.3",
+  "torch>=2.1",
+  "matplotlib>=3.7",
+  "joblib>=1.3",
+  "cloudpickle>=2.0",
+]
+
+[project.optional-dependencies]
+boost = ["xgboost>=2.0", "catboost>=1.2"]
+dev = ["pytest>=7", "nbclient", "nbformat", "ipykernel", "ruff"]
+all = ["simlearn[boost,dev]"]
+
+[tool.setuptools.packages.find]
+include = ["simlearn*"]
+
+[tool.pytest.ini_options]
+markers = ["slow: statistical validation and notebook execution (run with -m slow)"]
+addopts = "-m 'not slow'"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["E731"]  # small lambdas keep the registry and objectives readable
