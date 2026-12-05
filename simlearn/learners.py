@@ -177,7 +177,9 @@ class LGBMLearner:
         return self
 
     def predict(self, X):
-        return np.column_stack([m.predict(X) for m in self.models])
+        # The booster directly: same predictions (best iteration included) without sklearn's
+        # feature-name check, which warns on every call with recent sklearn/LightGBM versions.
+        return np.column_stack([m.booster_.predict(X) for m in self.models])
 
 
 def _ridge(device, seed, degree, alphas):
