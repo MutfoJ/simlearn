@@ -20,7 +20,7 @@ from .model import Model, Simulations
 from .moments import MomentBuilder
 from .tuning import tune
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = ["Estimator", "LEARNERS", "Model", "MomentBuilder", "RNG", "Report", "Simulations",
            "SklearnLearner", "compare", "evaluate", "get_device", "permutation_importance", "plots",
            "prior_mean", "register", "smm", "tune"]
