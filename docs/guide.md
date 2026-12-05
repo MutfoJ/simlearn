@@ -141,7 +141,9 @@ simulates `n` fresh datasets once; every estimator and the benchmark see the sam
 * `benchmark`: `"model"` (the model's `benchmark`), `"smm"` (generic simulated method of moments
   using the model's simulator and moments; `benchmark_options={"R": ..., "weighting": ...}`),
   `"prior"`, or a function `(model, data) -> [B, p]`. Computed per model, so moment-set variants
-  get their own GMM. Slow benchmarks (per-dataset MLE, SMM) run in parallel automatically.
+  get their own GMM. Slow benchmarks (per-dataset MLE, SMM) run in parallel automatically; when the
+  model lives on a GPU they run on CPU copies of it (`model.to("cpu")`) spread over the cores, which
+  beats a GPU for many small sequential optimizer steps.
 * `simulator=`: evaluate on data from another model (misspecification).
 
 `compare(model_or_variants, learners, L, ...)` fits every learner at every budget on nested

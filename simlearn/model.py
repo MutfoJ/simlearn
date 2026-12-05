@@ -1,6 +1,7 @@
 """Structural models: prior box, simulator and moments, plus fast simulation of
 (parameter, moment) training pairs."""
 
+import copy
 import inspect
 import warnings
 from dataclasses import dataclass
@@ -71,6 +72,16 @@ class Model:
     @property
     def width(self):
         return self.upper - self.lower
+
+    def to(self, device):
+        """A copy of the model on ``device``. Tensor attributes (also inside dicts,
+        lists and tuples) are moved; the original model is unchanged."""
+        clone = copy.copy(self)
+        target = get_device(device)
+        for name, value in vars(self).items():
+            setattr(clone, name, _move(value, target))
+        clone.device = target
+        return clone
 
     def tensor(self, x):
         """Convert to a tensor on the model's device and dtype."""
@@ -186,6 +197,16 @@ class Model:
         if cache is not None:
             sims.save(path)
         return sims
+
+
+def _move(value, device):
+    if torch.is_tensor(value):
+        return value.to(device)
+    if isinstance(value, dict):
+        return {k: _move(v, device) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_move(v, device) for v in value)
+    return value
 
 
 def resolve_chunk(model, chunk):

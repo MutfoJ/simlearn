@@ -3,6 +3,8 @@
 import warnings
 
 import numpy as np
+import pandas as pd
+import torch
 
 import simlearn as sl
 from simlearn.models import AR1, Linear
@@ -57,3 +59,28 @@ def test_plots_run(model, sims):
     sl.plots.estimates(report, "mu")
     sl.plots.predicted_vs_true(sl.evaluate(sl.Estimator(model, "ridge").fit(sims=sims), n=50), "sigma")
     sl.plots.loss_curve(sl.Estimator(model, "nn", {"epochs": 5}).fit(sims=sims))
+
+
+def test_model_to_copies_and_moves_tensors(model):
+    model.table = {"grid": torch.arange(3.0)}
+    clone = model.to("cpu")
+    assert clone is not model and clone.device.type == "cpu"
+    assert torch.equal(clone.table["grid"], model.table["grid"])
+    a, b = model.simulate_moments(200, seed=3), clone.simulate_moments(200, seed=3)
+    assert np.array_equal(a.moments, b.moments)
+
+
+def test_benchmarks_of_gpu_models_run_on_cpu_copies(model, sims):
+    est = sl.Estimator(model, "ridge").fit(sims=sims)
+    seen = []
+
+    def bench(m, data):
+        seen.append(m.device.type)
+        return sl.prior_mean(m, data)
+
+    cpu_report = sl.evaluate(est, n=64, truth=model.truth, benchmark=bench)
+    model.device = torch.device("cuda")  # pretend: simulation and benchmark must not touch it
+    gpu_report = sl.evaluate(est, n=64, truth=model.truth, benchmark=bench)
+    model.device = torch.device("cpu")
+    assert set(seen) == {"cpu"}
+    pd.testing.assert_frame_equal(cpu_report.metrics, gpu_report.metrics)

@@ -108,7 +108,13 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
     bench = resolve(benchmark, **(benchmark_options or {}))
     if chunk == "auto":  # with a benchmark: 32 small chunks spread its work over the workers
         chunk = ceil(n / 32) if bench else resolve_chunk(simulator, "auto")
-    outputs = _simulate_chunks(simulator, theta, derive_seed(seed, 91), chunk, n_jobs, models, bench)
+    run_simulator, run_models = simulator, models
+    if bench is not None and simulator.device.type == "cuda":
+        # Benchmarks (per-dataset MLE, SMM) are long chains of small steps: faster on CPU copies
+        # of the models, spread over the cores, than one after another on the GPU. The evaluation
+        # datasets are few, so simulating them on the CPU is cheap; the estimators still use the GPU.
+        run_simulator, run_models = simulator.to("cpu"), [m.to("cpu") for m in models]
+    outputs = _simulate_chunks(run_simulator, theta, derive_seed(seed, 91), chunk, n_jobs, run_models, bench)
     moments, reference, bench_seconds = {}, {}, {}
     for i, m in enumerate(models):
         moments[id(m)] = np.concatenate([out[0][i] for out in outputs])
