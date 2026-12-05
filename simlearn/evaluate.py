@@ -185,20 +185,37 @@ def compare(model, learners=("nn", "rf", "xgb", "ridge"), L=(1000, 5000), *, n=5
     return report
 
 
-def permutation_importance(est, n=1000, seed=0, repeats=3):
-    """Increase in unit-scale MSE when each moment is randomly permuted: which
-    moments does the learner actually use?"""
+def permutation_importance(est, n=1000, seed=0, repeats=3, groups=None, by_parameter=False):
+    """Increase in unit-scale MSE when a moment is randomly permuted across
+    simulated datasets: which moments does the learner actually use?
+
+    ``groups={"durations": ["found_job_by", "mean_duration"], ...}`` permutes the
+    moments whose names start with any listed prefix together (one row per group),
+    so that near-duplicate moments do not hide each other's importance. Moments in
+    no group keep their own row. ``by_parameter=True`` adds one column per parameter
+    next to the average ``mse_increase``."""
     sims = est.model.simulate_moments(n, derive_seed(seed, 93))
     X, Y = est._X(sims.moments), est.model.to_unit(sims.theta)
-    base = np.mean((est._unit(X) - Y) ** 2)
+    names, params = est.moment_names_, est.model.param_names
+    blocks = {}
+    for label, prefixes in (groups or {}).items():
+        prefixes = [prefixes] if isinstance(prefixes, str) else prefixes
+        blocks[label] = [j for j, m in enumerate(names) if m.startswith(tuple(prefixes))]
+        if not blocks[label]:
+            raise ValueError(f"Group {label!r} matches no moment; moments: {names}")
+    grouped = {j for cols in blocks.values() for j in cols}
+    blocks.update({m: [j] for j, m in enumerate(names) if j not in grouped})
+
+    base = ((est._unit(X) - Y) ** 2).mean(0)
     rng, rows = np.random.default_rng(seed), []
-    for j, name in enumerate(est.moment_names_):
-        losses = []
+    for label, cols in blocks.items():
+        increase = 0
         for _ in range(repeats):
             Xp = X.copy()
-            Xp[:, j] = rng.permutation(Xp[:, j])
-            losses.append(np.mean((est._unit(Xp) - Y) ** 2) - base)
-        rows.append({"moment": name, "mse_increase": np.mean(losses)})
+            Xp[:, cols] = X[rng.permutation(len(X))][:, cols]  # one shuffle for the whole group
+            increase = increase + (((est._unit(Xp) - Y) ** 2).mean(0) - base) / repeats
+        rows.append({"moment": label, **(dict(zip(params, increase, strict=True)) if by_parameter else {}),
+                     "mse_increase": increase.mean()})
     return pd.DataFrame(rows).sort_values("mse_increase", ascending=False, ignore_index=True)
 
 

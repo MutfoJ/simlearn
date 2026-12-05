@@ -78,7 +78,9 @@ number of learners.
 
 Moments are averaged over all non-batch dimensions. Constant moments are dropped automatically
 at training time. Choose moments that move with every parameter; check with
-`permutation_importance(est)`.
+`permutation_importance(est, by_parameter=True)` (which moments identify which parameter).
+Near-duplicate moments hide each other's importance: permute them together with
+`groups={"durations": ["found_job_by", "mean_duration"]}` (name prefixes).
 
 ## 4. Learners
 

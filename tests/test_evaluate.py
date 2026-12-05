@@ -4,6 +4,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 
 import simlearn as sl
@@ -50,6 +51,13 @@ def test_permutation_importance_finds_the_informative_moment(model, sims):
     est = sl.Estimator(model, "ridge").fit(sims=sims)
     table = sl.permutation_importance(est, n=500)
     assert set(table["moment"]) == {"mean_y", "var_y"} and (table["mse_increase"] > 0).all()
+    per = sl.permutation_importance(est, n=500, by_parameter=True).set_index("moment")
+    assert per.loc["mean_y", "mu"] > per.loc["var_y", "mu"] and per.loc["var_y", "sigma"] > per.loc["mean_y", "sigma"]
+    assert np.allclose(per[["mu", "sigma"]].mean(1), per["mse_increase"])
+    both = sl.permutation_importance(est, n=500, groups={"all": ["mean", "var"]})
+    assert list(both["moment"]) == ["all"] and both.loc[0, "mse_increase"] > table["mse_increase"].max()
+    with pytest.raises(ValueError, match="matches no moment"):
+        sl.permutation_importance(est, n=50, groups={"x": ["nope"]})
 
 
 def test_plots_run(model, sims):
