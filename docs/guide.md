@@ -35,7 +35,7 @@ class MyModel(sl.Model):
 * Fixed covariates are drawn once in `__init__` (`self.x = self.rng(seed).normal(n)`) and shared
   by all datasets. Pass them to the builder as 1-D arrays.
 * `vectorized = False`: `simulate(theta_row, rng)` handles one `[p]` vector and returns unbatched
-  arrays; simlearn stacks them. Combine with `n_jobs` for speed.
+  arrays; simlearn stacks them and spreads chunks over CPU cores automatically.
 * Parameters per instance: set `self.params` (and `self.truth`) in `__init__` *before* calling
   `super().__init__()` (see `models/_regression.py`).
 
@@ -49,9 +49,14 @@ Useful methods: `sample_prior(L)`, `to_unit / from_unit`, `theta(values)`,
 `derive_seed(seed, 1, i)`, so results are reproducible for a given `(seed, chunk)`, independent
 of `n_jobs`, and chunks can run in any order:
 
-* on **CUDA** chunks run one after another on the GPU (use large chunks, e.g. 16k);
-* on **CPU** `n_jobs` chunks run in parallel processes (joblib/loky). The pool starts once per
-  session (a few seconds) and is then reused; each worker gets its share of torch threads;
+* `chunk="auto"` (default): 4096 rows on CPU, 32768 on CUDA (halved automatically if the GPU runs
+  out of memory), 256 for non-vectorized simulators so that many chunks keep all cores busy;
+* on **CUDA** chunks run one after another on the GPU;
+* on **CPU**, `n_jobs="auto"` (default) runs the first chunk, times it, and processes the rest in
+  parallel processes (joblib/loky) only if they would take longer than
+  `simlearn.backend.PARALLEL_AFTER` seconds (10): worker start-up costs a few seconds, so short
+  jobs stay serial. `n_jobs=1` forces serial, `-1` all cores. The pool is reused across calls and
+  each worker gets its share of torch threads;
 * only the moment matrix leaves the device: memory stays bounded by one chunk of raw data.
 
 The result is a `Simulations` object (`theta [L, p]`, `moments [L, k]`, names, seconds) that you
@@ -81,6 +86,7 @@ at training time. Choose moments that move with every parameter; check with
 |---|---|---|---|
 | `nn` | PyTorch MLP, AdamW, LR on plateau, early stopping | CUDA/CPU | `loss="gaussian"` adds a variance head |
 | `xgb` | XGBoost, one multi-output booster, early stopping | CUDA/CPU | strong default for tabular moments |
+| `lgbm` | LightGBM, one booster per parameter, early stopping | CPU | fastest booster on large L |
 | `catboost` | CatBoost MultiRMSE, early stopping | CPU | |
 | `rf` | sklearn random forest | CPU, all cores | robust, little tuning |
 | `ridge` | polynomial features + RidgeCV | CPU | fast smooth baseline; `degree` 1–3 |
@@ -96,11 +102,21 @@ at training time. Choose moments that move with every parameter; check with
 
 ### Tuning
 
-`Estimator(..., tune="holdout" | "cv" | {...})` runs `simlearn.tune` before training:
-random (or grid) search over the learner's `space`, scored by unit-scale RMSE on a 20% holdout of
-the simulations or by k-fold CV. Simulations are i.i.d., so the holdout is a clean validation set;
-CV is worth it only when simulating is expensive. Trials are kept in `est.trials_`; tuning time is
-in `est.timings["tune"]`.
+`Estimator(..., tune=True)` runs `simlearn.tune` before training, scored by unit-scale RMSE on a
+20% holdout of the simulations (simulations are i.i.d., so the holdout is a clean validation set).
+
+* **search** — `"halving"` (default): 27 random candidates from the learner's `space` are trained on
+  1/9 of the training split, the best 9 on 1/3, the best 3 on all of it. About as costly as 9 full
+  trainings, and the winner is picked at full size (the best network size grows with L).
+  `"random"` (20 full-size candidates) and `"grid"` are also available.
+* **timeout** — seconds; no new candidate starts after it (`tune={"timeout": 300}`).
+* **validation** — `"holdout"` or `"cv"` (k-fold; worth it only when simulating is expensive).
+* **space** — your own ranges, required for sklearn regressors passed as instances:
+  `tune={"space": {"max_depth": [3, 5, None], "learning_rate": loguniform(0.02, 0.3)}}`.
+
+Trials are kept in `est.trials_` (one row per candidate and rung); tuning time is in
+`est.timings["tune"]`. Tuning only shrinks the learner's approximation error: if learning curves of
+several learners are flat at the same level, improve the moments instead.
 
 ## 5. Uncertainty
 
@@ -117,7 +133,7 @@ guaranteed. Always check coverage with `evaluate(..., truth=..., se=...)`.
 
 ## 6. Evaluation
 
-`evaluate(estimators, n, truth=None, benchmark=None, se=None, simulator=None, n_jobs=1)`
+`evaluate(estimators, n, truth=None, benchmark=None, se=None, simulator=None)`
 simulates `n` fresh datasets once; every estimator and the benchmark see the same data.
 
 * `truth=None`: test set from the prior → `nrmse` (RMSE / box width), `r2` (vs the prior mean).
@@ -125,7 +141,7 @@ simulates `n` fresh datasets once; every estimator and the benchmark see the sam
 * `benchmark`: `"model"` (the model's `benchmark`), `"smm"` (generic simulated method of moments
   using the model's simulator and moments; `benchmark_options={"R": ..., "weighting": ...}`),
   `"prior"`, or a function `(model, data) -> [B, p]`. Computed per model, so moment-set variants
-  get their own GMM. Parallel across datasets with `n_jobs`.
+  get their own GMM. Slow benchmarks (per-dataset MLE, SMM) run in parallel automatically.
 * `simulator=`: evaluate on data from another model (misspecification).
 
 `compare(model_or_variants, learners, L, ...)` fits every learner at every budget on nested
@@ -146,6 +162,8 @@ Plots (`sl.plots`): `learning_curve`, `time_accuracy`, `heatmap`, `estimates`,
    over datasets are not.
 2. Keep moments as tensor operations; they run on the simulation device.
 3. Simulate once, reuse `Simulations` for every learner and budget (`sims[:L]`).
-4. Non-vectorizable simulator → `vectorized = False` and `n_jobs=-1`.
-5. GPU → large `chunk`, `nn`/`xgb` learners.
-6. Benchmarks dominate evaluation time → `evaluate(..., n_jobs=-1)`.
+4. Defaults are automatic (`chunk="auto"`, `n_jobs="auto"`): parallel processes start only when the
+   work is slow. Lower `simlearn.backend.PARALLEL_AFTER` to go parallel sooner in a long session.
+5. GPU → `nn`/`xgb` learners; chunks are already large.
+6. Cheapest learners first: `ridge` and `lgbm` train in seconds; check with `compare` whether
+   `nn` is worth its cost on your model.

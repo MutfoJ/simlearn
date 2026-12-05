@@ -8,6 +8,7 @@ Add your own with :func:`register`, or pass any sklearn regressor directly:
 ``Estimator(model, learner=ExtraTreesRegressor())``.
 """
 
+import inspect
 from dataclasses import dataclass
 from importlib import import_module
 
@@ -150,6 +151,35 @@ class CatBoostLearner:
         return np.asarray(self.model.predict(X)).reshape(len(X), -1)
 
 
+class LGBMLearner:
+    """LightGBM with early stopping. LightGBM has no multi-output mode, so it
+    fits one booster per parameter (each using all cores)."""
+
+    early_stopping = True
+
+    def __init__(self, device, seed, early_stopping_rounds=50, **params):
+        self.params = dict(params, random_state=seed, verbose=-1)
+        self.rounds = early_stopping_rounds
+
+    def fit(self, X, Y, X_val=None, Y_val=None):
+        lgb = import_module("lightgbm")
+        new_api = "eval_X" in inspect.signature(lgb.LGBMRegressor.fit).parameters  # LightGBM >= 4.6
+        self.models = []
+        for j in range(Y.shape[1]):
+            model, y = lgb.LGBMRegressor(**self.params), np.ascontiguousarray(Y[:, j])
+            if X_val is None:
+                model.fit(X, y)
+            else:
+                y_val = np.ascontiguousarray(Y_val[:, j])
+                validation = {"eval_X": (X_val,), "eval_y": (y_val,)} if new_api else {"eval_set": [(X_val, y_val)]}
+                model.fit(X, y, callbacks=[lgb.early_stopping(self.rounds, verbose=False)], **validation)
+            self.models.append(model)
+        return self
+
+    def predict(self, X):
+        return np.column_stack([m.predict(X) for m in self.models])
+
+
 def _ridge(device, seed, degree, alphas):
     # Polynomial ridge: a cheap, smooth global approximation of E[θ|m].
     poly = PolynomialFeatures(degree, include_bias=False)
@@ -170,6 +200,11 @@ register("xgb", lambda device, seed, **p: XGBLearner(device, seed, **p),
          space=dict(max_depth=[3, 4, 5, 6, 8], learning_rate=loguniform(0.01, 0.2),
                     min_child_weight=[1, 5, 10], subsample=[0.6, 0.8, 1.0], colsample_bytree=[0.5, 0.8, 1.0]),
          gpu=True)
+register("lgbm", lambda device, seed, **p: LGBMLearner(device, seed, **p),
+         defaults=dict(n_estimators=2000, learning_rate=0.05, num_leaves=31, min_child_samples=20,
+                       subsample=0.8, subsample_freq=1, colsample_bytree=0.8),
+         space=dict(num_leaves=[15, 31, 63, 127], learning_rate=loguniform(0.01, 0.2),
+                    min_child_samples=[5, 20, 50], subsample=[0.6, 0.8, 1.0], colsample_bytree=[0.5, 0.8, 1.0]))
 register("catboost", lambda device, seed, **p: CatBoostLearner(device, seed, **p),
          defaults=dict(iterations=2000, learning_rate=0.05, depth=6),
          space=dict(depth=[4, 6, 8], learning_rate=loguniform(0.01, 0.2), l2_leaf_reg=[1, 3, 10]))

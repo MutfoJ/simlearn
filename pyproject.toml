@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-boost = ["xgboost>=2.0", "catboost>=1.2"]
+boost = ["xgboost>=2.0", "lightgbm>=4.0", "catboost>=1.2"]
 dev = ["pytest>=7", "nbclient", "nbformat", "ipykernel", "ruff"]
 all = ["simlearn[boost,dev]"]
 

@@ -17,10 +17,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .backend import Timer, derive_seed, n_workers
+from .backend import Timer, derive_seed
 from .benchmarks import resolve
 from .estimator import Estimator
-from .model import _simulate_chunks
+from .model import _simulate_chunks, resolve_chunk
 
 
 @dataclass
@@ -75,7 +75,7 @@ class Report:
 
 
 def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark_options=None,
-             se=None, level=0.95, B=100, simulator=None, n_jobs=1, chunk=None, info=None):
+             se=None, level=0.95, B=100, simulator=None, n_jobs="auto", chunk="auto", info=None):
     """Evaluate one or several fitted estimators on ``n`` fresh datasets.
 
     Parameters
@@ -89,9 +89,9 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
         Also compute standard errors and report interval coverage.
     simulator : Model
         Generate evaluation data with a different model (misspecification checks).
-    n_jobs : int
-        CPU processes for simulation and benchmark (benchmarks are parallelized
-        across datasets).
+    n_jobs : "auto" or int
+        CPU processes for simulation and benchmark; ``"auto"`` goes parallel only
+        when the work is slow (e.g. a per-dataset MLE or SMM benchmark).
     """
     ests = _as_dict(estimators)
     first = next(iter(ests.values()))
@@ -106,8 +106,8 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
     # Simulate the evaluation data once; compute every distinct moment set from it.
     models = list({id(e.model): e.model for e in ests.values()}.values())
     bench = resolve(benchmark, **(benchmark_options or {}))
-    if chunk is None:  # small chunks spread benchmark work over the workers
-        chunk = ceil(n / (4 * n_workers(n_jobs))) if bench and n_workers(n_jobs) > 1 else 4096
+    if chunk == "auto":  # with a benchmark: 32 small chunks spread its work over the workers
+        chunk = ceil(n / 32) if bench else resolve_chunk(simulator, "auto")
     outputs = _simulate_chunks(simulator, theta, derive_seed(seed, 91), chunk, n_jobs, models, bench)
     moments, reference, bench_seconds = {}, {}, {}
     for i, m in enumerate(models):
@@ -150,7 +150,7 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
 
 def compare(model, learners=("nn", "rf", "xgb", "ridge"), L=(1000, 5000), *, n=500, truth=None,
             benchmark=None, benchmark_options=None, params=None, tune=None, se=None, seed=0,
-            n_jobs=1, chunk=4096, device="auto"):
+            n_jobs="auto", chunk="auto", device="auto"):
     """Train every learner at every budget ``L`` on shared simulations and evaluate
     them all on the same test datasets.
 

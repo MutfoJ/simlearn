@@ -18,19 +18,20 @@ est.evaluate(n=300, truth=model.truth, benchmark="model").table()   # vs probit 
 ```
 
 * **Any simulable model**: from OLS-like toys to sequential search; vectorized or loop-based simulators.
-* **Any learner**: neural net (PyTorch), XGBoost, CatBoost, random forest, polynomial ridge, kNN,
-  any sklearn regressor, or your own; hyperparameter tuning by holdout or cross-validation.
+* **Any learner**: neural net (PyTorch), XGBoost, LightGBM, CatBoost, random forest, polynomial ridge,
+  kNN, any sklearn regressor, or your own; one-flag tuning (`tune=True`: successive halving).
 * **Uncertainty for every learner**: learned posterior SDs (cross-fitted) and a bias-corrected
   parametric bootstrap.
 * **Evaluation built in**: test sets over the prior, Monte Carlo at a fixed truth, coverage,
   classical benchmarks (the model's OLS/MLE/GMM, or generic SMM), learning curves, timings.
-* **Fast**: vectorized simulation on CPU or CUDA, chunked and reproducible, parallel CPU processes
-  for slow simulators and benchmarks, disk caching.
+* **Fast by default**: vectorized simulation on CPU or CUDA in automatically sized chunks; parallel
+  CPU processes switch on by themselves when a simulator or benchmark is slow; results are identical
+  either way; disk caching.
 
 ## Install
 
 ```bash
-pip install "simlearn[boost] @ git+https://github.com/MutfoJ/simlearn"   # boost = xgboost + catboost
+pip install "simlearn[boost] @ git+https://github.com/MutfoJ/simlearn"   # boost = xgboost, lightgbm, catboost
 ```
 
 For development: clone, then `pip install -e ".[all]"`. On a CPU-only machine install the small
@@ -79,11 +80,11 @@ The [guide](docs/guide.md) explains every component and its design choices.
 simlearn/
   model.py        Model base class, chunked/parallel simulation, Simulations container
   moments.py      MomentBuilder: named moments (mean, var, cov, quantiles, shares, ...)
-  learners.py     learner registry: nn, xgb, catboost, rf, ridge, knn, sklearn adapter
+  learners.py     learner registry: nn, xgb, lgbm, catboost, rf, ridge, knn, sklearn adapter
   neural.py       PyTorch MLP (MSE or Gaussian loss), GPU-ready
   estimator.py    Estimator: fit / estimate / summary / bootstrap / save
   uncertainty.py  cross-fitted posterior variance for any learner
-  tuning.py       random/grid search on holdout or k-fold CV
+  tuning.py       successive halving, random or grid search; holdout or k-fold CV
   benchmarks.py   model benchmark, generic SMM, prior mean
   evaluate.py     evaluate, compare, Report, permutation importance
   plots.py        learning curves, time-accuracy, heatmaps, histograms, coverage

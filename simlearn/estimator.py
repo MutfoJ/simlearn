@@ -28,13 +28,15 @@ class Estimator:
     Parameters
     ----------
     learner : str or sklearn regressor
-        ``"nn"``, ``"rf"``, ``"xgb"``, ``"catboost"``, ``"ridge"``, ``"knn"``, any
+        ``"nn"``, ``"xgb"``, ``"lgbm"``, ``"catboost"``, ``"rf"``, ``"ridge"``, ``"knn"``, any
         registered name, or an sklearn regressor instance.
     params : dict
         Overrides of the learner's default hyperparameters.
-    tune : None, "holdout", "cv" or dict
-        Hyperparameter search before training, e.g.
-        ``{"validation": "cv", "n_trials": 30, "space": {...}}``.
+    tune : None, True, "holdout", "cv" or dict
+        Hyperparameter search before training (see :func:`simlearn.tune`).
+        ``True`` = successive halving over the learner's search space on a
+        holdout; a dict sets options, e.g. ``{"timeout": 300}``,
+        ``{"search": "random", "n_trials": 30}`` or ``{"space": {...}}``.
     folds : int
         Cross-fitting folds for the learned posterior variance (computed lazily,
         the first time standard errors are requested).
@@ -45,12 +47,13 @@ class Estimator:
     def __init__(self, model, learner="nn", params=None, *, tune=None, folds=5, clip=True,
                  seed=0, device="auto"):
         self.model, self.learner, self.params = model, learner, dict(params or {})
-        self.tune = {"validation": tune} if isinstance(tune, str) else tune
+        self.tune = ({"validation": tune} if isinstance(tune, str) else {} if tune is True
+                     else None if tune is False else tune)
         self.folds, self.clip, self.seed = folds, clip, seed
         self.device = get_device(device)
 
     # -- training -----------------------------------------------------------------
-    def fit(self, L=None, *, sims=None, n_jobs=1, chunk=4096, cache=None):
+    def fit(self, L=None, *, sims=None, n_jobs="auto", chunk="auto", cache=None):
         """Simulate ``L`` training pairs (or reuse ``sims``) and train the learner.
 
         ``n_jobs``, ``chunk`` and ``cache`` are passed to
@@ -73,11 +76,10 @@ class Estimator:
         Y = self.model.to_unit(sims.theta).astype(np.float32)
 
         self.params_, self.trials_, self.timings["tune"] = dict(self.params), None, 0.0
-        if self.tune:
+        if self.tune is not None:
             with Timer(self.device) as t:
-                options = {"validation": "holdout", **self.tune}
                 self.params_, self.trials_ = tune_learner(X, Y, self.learner, self.params, seed=self.seed,
-                                                          device=self.device, **options)
+                                                          device=self.device, **self.tune)
             self.timings["tune"] = t.seconds
         with Timer(self.device) as t:
             self.learner_ = fit_learner(self.learner, self.params_, X, Y, self.device, self.seed)
@@ -141,13 +143,13 @@ class Estimator:
             var = self._variance.predict(X)
         return np.sqrt(np.maximum(var, 0)) * self.model.width
 
-    def bootstrap(self, data, B=200, seed=0, batched=False, n_jobs=1):
+    def bootstrap(self, data, B=200, seed=0, batched=False, n_jobs="auto"):
         """Parametric bootstrap: re-estimate on ``B`` datasets simulated at the
         estimate. Returns draws ``[n_datasets, B, p]``."""
         points = self.model.from_unit(self._unit(self._X(self.model.moment_matrix(data, batched)[0])))
         return self._bootstrap_points(points, B, seed, n_jobs)
 
-    def _bootstrap_points(self, points, B, seed, n_jobs=1):
+    def _bootstrap_points(self, points, B, seed, n_jobs="auto"):
         # All datasets' bootstrap samples in one vectorized simulation call.
         sims = self.model.simulate_moments(theta=np.repeat(points, B, axis=0), seed=derive_seed(seed, 7),
                                            n_jobs=n_jobs)

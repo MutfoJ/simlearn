@@ -31,7 +31,8 @@ def test_simulation_is_reproducible_and_parallel_matches_serial(model):
     a = model.simulate_moments(500, seed=4, chunk=128)
     b = model.simulate_moments(500, seed=4, chunk=128)
     c = model.simulate_moments(500, seed=4, chunk=128, n_jobs=2)
-    assert np.array_equal(a.moments, b.moments) and np.array_equal(a.moments, c.moments)
+    d = model.simulate_moments(500, seed=4, chunk=128, n_jobs="auto")
+    assert all(np.array_equal(a.moments, x.moments) for x in (b, c, d))
     assert a.moment_names == ["mean_y", "var_y"] and a.theta.shape == (500, 2)
     assert np.all((a.theta >= model.lower) & (a.theta <= model.upper))
     assert not np.array_equal(a.moments, model.simulate_moments(500, seed=5, chunk=128).moments)
@@ -108,3 +109,22 @@ def test_builtin_benchmarks_recover_truth(name, tol):
     model = getattr(models, name)(device="cpu")
     estimates = np.asarray(model.benchmark(model.sample_data(seed=3, n_datasets=20)))
     assert np.allclose(estimates.mean(0), model.theta(), atol=tol)
+
+
+def test_auto_parallel_switches_on_for_slow_work_and_keeps_results(model, monkeypatch):
+    from simlearn import backend
+    serial = model.simulate_moments(400, seed=2, chunk=100, n_jobs=1)
+    monkeypatch.setattr(backend, "PARALLEL_AFTER", 0.0)  # treat everything as slow
+    calls = []
+    real = backend.Parallel
+    monkeypatch.setattr(backend, "Parallel", lambda *a, **k: calls.append(k) or real(*a, **k))
+    auto = model.simulate_moments(400, seed=2, chunk=100, n_jobs="auto")
+    assert calls and calls[0]["n_jobs"] == 3  # first chunk timed serially, 3 left for the workers
+    assert np.array_equal(serial.moments, auto.moments)
+
+
+def test_auto_chunk_depends_on_simulator(model):
+    from simlearn.model import resolve_chunk
+    assert resolve_chunk(model, "auto") == 4096 and resolve_chunk(model, 100) == 100
+    model.vectorized = False
+    assert resolve_chunk(model, "auto") == 256

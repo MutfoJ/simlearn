@@ -2,6 +2,7 @@
 (parameter, moment) training pairs."""
 
 import inspect
+import warnings
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -148,29 +149,52 @@ class Model:
                 M.add(out, "m")
         return M.build()
 
-    def simulate_moments(self, L=None, seed=0, *, theta=None, chunk=4096, n_jobs=1, cache=None):
+    def simulate_moments(self, L=None, seed=0, *, theta=None, chunk="auto", n_jobs="auto", cache=None):
         """Simulate training pairs: draw θ from the prior (or use ``theta``),
         simulate one dataset per θ and compute its moments.
 
-        Work is split into chunks of ``chunk`` datasets, each with its own seed:
-        results are reproducible for a given ``(seed, chunk)``. On CPU,
-        ``n_jobs`` chunks run in parallel processes (``-1`` = all cores); on CUDA
-        chunks run on the GPU one after another. ``cache="dir"`` stores the result
-        and reloads it when called again with identical settings.
+        Work is split into chunks of ``chunk`` datasets, each with its own seed,
+        so results are reproducible for a given ``(seed, chunk)`` whatever
+        ``n_jobs`` is. ``chunk="auto"``: 4096 on CPU, 32768 on CUDA (halved if
+        the GPU runs out of memory), 256 for non-vectorized simulators.
+        ``n_jobs="auto"`` runs chunks in parallel CPU processes when the serial
+        run would be slow (see :func:`simlearn.backend.pmap`); ``1`` = serial,
+        ``-1`` = all cores; CUDA chunks always run one after another.
+        ``cache="dir"`` stores the result and reloads it when called again with
+        identical settings.
         """
         theta = self.sample_prior(L, seed) if theta is None else np.atleast_2d(np.asarray(theta, float))
+        size = resolve_chunk(self, chunk)
         if cache is not None:
-            path = Path(cache) / f"{_cache_key(self, theta, seed, chunk)}.npz"
+            path = Path(cache) / f"{_cache_key(self, theta, seed, size)}.npz"
             if path.exists():
                 return Simulations.load(path)
         with Timer(self.device) as timer:
-            outputs = _simulate_chunks(self, theta, seed, chunk, n_jobs)
+            while True:
+                try:
+                    outputs = _simulate_chunks(self, theta, seed, size, n_jobs)
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if chunk != "auto" or size <= 256:
+                        raise
+                    torch.cuda.empty_cache()
+                    size //= 2
+                    warnings.warn(f"GPU out of memory: retrying with chunk={size}", stacklevel=2)
         moments = np.concatenate([out[0][0] for out in outputs])
         names = outputs[0][1][0]
         sims = Simulations(theta, moments, names, list(self.param_names), timer.seconds)
         if cache is not None:
             sims.save(path)
         return sims
+
+
+def resolve_chunk(model, chunk):
+    """Rows per simulation chunk; ``"auto"`` depends on the device and simulator type."""
+    if chunk != "auto":
+        return int(chunk)
+    if not model.vectorized:
+        return 256  # loop-based: many small chunks keep all CPU workers busy
+    return 32768 if model.device.type == "cuda" else 4096
 
 
 def _simulate_chunks(simulator, theta, seed, chunk, n_jobs, models=None, benchmark=None):

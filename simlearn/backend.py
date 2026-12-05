@@ -90,24 +90,41 @@ class Timer:
         self.seconds = perf_counter() - self._start
 
 
+#: ``n_jobs="auto"`` switches to parallel processes when the serial run is
+#: predicted to take longer than this many seconds (worker start-up costs a few).
+PARALLEL_AFTER = 10.0
+_IN_WORKER = False  # set inside worker processes: no nested pools
+
+
 def n_workers(n_jobs):
-    """Translate joblib-style ``n_jobs`` (-1 = all cores) into a worker count."""
+    """Translate joblib-style ``n_jobs`` (-1 or "auto" = all cores) into a worker count."""
     if n_jobs is None:
         return 1
+    if n_jobs == "auto":
+        return cpu_count()
     return max(1, cpu_count() + 1 + n_jobs if n_jobs < 0 else n_jobs)
 
 
-def pmap(function, items, n_jobs=1):
-    """``[function(item) for item in items]``, in parallel processes when n_jobs != 1.
+def pmap(function, items, n_jobs="auto"):
+    """``[function(item) for item in items]``, in parallel processes when worth it.
 
-    Each worker limits torch to its share of the cores so processes do not
-    oversubscribe the CPU. Results keep the input order. The process pool is
-    reused across calls with the same ``n_jobs``: the start-up cost (a few
-    seconds, workers import torch) is paid once per session.
+    ``n_jobs="auto"`` runs the first item serially, times it, and processes the
+    rest on all cores only if they would take longer than :data:`PARALLEL_AFTER`
+    seconds; ``1`` is always serial, ``-1`` always all cores. Each worker limits
+    torch to its share of the cores so processes do not oversubscribe the CPU.
+    Results keep the input order. The process pool is reused across calls: its
+    start-up (workers import torch) is paid once per session.
     """
     items = list(items)
-    workers = n_workers(n_jobs)
-    if workers <= 1 or len(items) <= 1:
+    if _IN_WORKER or len(items) <= 1 or cpu_count() <= 1:
+        return [function(item) for item in items]
+    if n_jobs == "auto":
+        start = perf_counter()
+        first = function(items[0])
+        slow = (perf_counter() - start) * (len(items) - 1) > PARALLEL_AFTER
+        return [first, *pmap(function, items[1:], -1 if slow else 1)]
+    workers = min(n_workers(n_jobs), len(items))
+    if workers <= 1:
         return [function(item) for item in items]
     threads = max(1, cpu_count() // workers)
     return Parallel(n_jobs=workers, backend="loky")(
@@ -116,5 +133,7 @@ def pmap(function, items, n_jobs=1):
 
 
 def _with_threads(function, item, threads):
+    global _IN_WORKER
+    _IN_WORKER = True
     torch.set_num_threads(threads)
     return function(item)

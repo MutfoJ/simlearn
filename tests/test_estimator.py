@@ -8,7 +8,7 @@ from sklearn.ensemble import ExtraTreesRegressor
 import simlearn as sl
 
 FAST = {"nn": {"epochs": 30, "width": 32}, "rf": {"n_estimators": 50}, "xgb": {"n_estimators": 200},
-        "catboost": {"iterations": 200}, "ridge": {}, "knn": {}}
+        "lgbm": {"n_estimators": 200}, "catboost": {"iterations": 200}, "ridge": {}, "knn": {}}
 
 
 @pytest.mark.parametrize("learner", list(FAST))
@@ -85,3 +85,17 @@ def test_save_and_load(model, sims, tmp_path):
     est.save(tmp_path / "est.pkl")
     data = model.sample_data(seed=4)
     assert np.allclose(sl.Estimator.load(tmp_path / "est.pkl").estimate(data), est.estimate(data))
+
+
+def test_halving_promotes_the_best_third_to_more_data(model, sims):
+    est = sl.Estimator(model, "knn", tune={"n_trials": 9, "space": {"k": [3, 5, 10, 20, 40, 80]}}).fit(sims=sims)
+    t = est.trials_
+    assert sorted(t.groupby("rung").size().tolist()) == [3, 9]  # 9 candidates, then the best 3
+    assert t.loc[0, "rung"] == 1 and t["n_train"].max() == int(0.8 * len(sims))
+    assert est.params_["k"] == t.loc[0, "k"]
+
+
+def test_tune_true_and_timeout(model, sims):
+    quick = sl.Estimator(model, "ridge", tune={"timeout": 0.0}).fit(sims=sims)
+    assert len(quick.trials_) == 1  # the first candidate always runs
+    assert sl.Estimator(model, "knn", tune=True).fit(sims=sims[:600]).trials_["rung"].max() == 2
