@@ -15,7 +15,8 @@ from scipy.stats import norm
 from ._version import __version__
 from .backend import Timer, derive_seed, get_device
 from .learners import train_learner, uses_units
-from .model import source_key
+from .model import _run_chunks, source_key, unit_draws
+from .neural import MLP, SetNet
 from .tuning import tune as tune_learner
 from .uncertainty import CrossFitVariance
 
@@ -49,6 +50,9 @@ class Estimator:
         stopping, the ridge penalty, and the validation RMSE ``val_rmse_``).
     box : None or (lower, upper)
         Train on a smaller box than the model's prior (local refinement does this).
+    design : "random" or "sobol"
+        How θ is drawn in the box: independent uniform draws, or a scrambled Sobol
+        sequence that fills the box more evenly (see :meth:`Model.sample_prior`).
     device : "auto" or a torch device
         Where learners that can use a GPU train ("auto": CUDA, else Apple MPS, else CPU).
 
@@ -58,11 +62,12 @@ class Estimator:
     """
 
     def __init__(self, model, learner="nn", params=None, *, tune=None, folds=5, clip=True, seed=0,
-                 device="auto", val_frac=0.1, box=None):
+                 device="auto", val_frac=0.1, box=None, design="random"):
         self.model, self.learner, self.params = model, learner, dict(params or {})
         self.tune = ({"validation": tune} if isinstance(tune, str) else {} if tune is True
                      else None if tune is False else tune)
         self.folds, self.clip, self.seed, self.val_frac = folds, clip, seed, val_frac
+        self.design = design
         self.device = get_device(device, mps=True)
         self.uses_units = uses_units(learner)
         lower, upper = (model.lower, model.upper) if box is None else box
@@ -84,21 +89,27 @@ class Estimator:
 
     def _sample_box(self, L, seed):
         # Same draws as model.sample_prior when the box is the model's prior.
-        return self._from_unit(np.random.default_rng(derive_seed(seed, 0)).random((L, len(self.lower_))))
+        return self._from_unit(unit_draws(L, len(self.lower_), seed, getattr(self, "design", "random")))
 
     # -- training -----------------------------------------------------------------
-    def fit(self, L=None, *, sims=None, n_jobs="auto", chunk="auto", cache=None):
+    def fit(self, L=None, *, sims=None, n_jobs="auto", chunk="auto", cache=None, init_from=None):
         """Simulate ``L`` training pairs (or reuse ``sims``) and train the learner.
 
         ``cache="dir"`` stores the trained estimator (and the simulations) and loads
         them when called again with identical settings: same model code and
-        attributes, learner, hyperparameters, seed, box and L.
+        attributes, learner, hyperparameters, seed, box and L. Cached estimators are
+        pickles, loaded automatically: use a folder that only you can write to.
+
+        ``init_from``: a fitted Estimator of the same model and learner (e.g. the
+        previous refinement round) whose network starts this training (warm start;
+        ``nn`` and ``setnet`` only, other learners train from scratch).
         """
+        previous = self._warm_source(init_from)
         path = None
         if cache is not None:
-            path = Path(cache) / f"estimator_{self._fit_key(L, sims, chunk)}.pt"
+            path = Path(cache) / f"estimator_{self._fit_key(L, sims, chunk, previous)}.pt"
             if path.exists():
-                loaded = Estimator.load(path, device=self.device)
+                loaded = Estimator._load(path, device=self.device, legacy=False)
                 self.__dict__.update(loaded.__dict__)
                 self.from_cache_ = True
                 return self
@@ -131,7 +142,7 @@ class Estimator:
         X = sims.units[rows] if self.uses_units else self._standardize(raw[:, self.keep_])
         Y = self._to_unit(sims.theta[rows]).astype(np.float32)
 
-        # Validation split: the last val_frac of the (i.i.d., randomly ordered) simulations.
+        # Validation split: the last val_frac of the simulations.
         # Slices, not copies: units can take gigabytes.
         n_val = int(round(self.val_frac * len(X))) if len(X) >= 20 else 0
         cut = len(X) - n_val
@@ -151,7 +162,7 @@ class Estimator:
             self.timings["tune"] = t.seconds
         with Timer(self.device) as t:
             self.learner_ = train_learner(self.learner, self.params_, X_fit, Y_fit, X_val, Y_val, self.device,
-                                          self.seed)
+                                          self.seed, init=self._warm_init(previous))
         self.timings["train"] = t.seconds
         self.steps_ = getattr(self.learner_, "steps", None)
         names = self.model.param_names
@@ -165,11 +176,44 @@ class Estimator:
             self.save(path)
         return self
 
-    def _fit_key(self, L, sims, chunk):
+    def _warm_source(self, previous):
+        if (isinstance(getattr(previous, "learner_", None), (MLP, SetNet)) and previous.learner == self.learner
+                and previous.model.param_names == self.model.param_names):
+            return copy.copy(previous) if previous is self else previous
+        return None
+
+    def _warm_init(self, previous):
+        """``(previous learner, transform)`` for a warm start from the fitted Estimator
+        ``previous``, or None. The transform maps the previous network's coordinates
+        (its box, its moment standardization) to this one's."""
+        if previous is None:
+            return None
+        transform = {"out_scale": previous.width_ / self.width_,
+                     "out_shift": (previous.lower_ - self.lower_) / self.width_}
+        if (not self.uses_units and np.array_equal(previous.keep_, self.keep_)
+                and previous.moment_names_ == self.moment_names_):
+            transform["in_scale"] = self.scale_ / previous.scale_
+            transform["in_shift"] = (self.center_ - previous.center_) / previous.scale_
+        return previous.learner_, transform
+
+    def _fit_key(self, L, sims, chunk, previous):
         learner = self.learner if isinstance(self.learner, str) else joblib.hash(self.learner)
-        data = ("L", L, chunk) if sims is None else ("sims", joblib.hash((sims.theta, sims.moments, sims.units)))
+        data = (("L", L, chunk) if sims is None else
+                ("sims", joblib.hash((sims.theta, sims.moments, sims.units, sims.param_names, sims.moment_names))))
+        start = None
+        if previous is not None:
+            network = previous.learner_
+            weights = [{name: value.detach().cpu().numpy() for name, value in module.state_dict().items()}
+                       for module in network._modules()]
+            inputs = ((previous.keep_, previous.moment_names_, previous.center_, previous.scale_)
+                      if isinstance(network, MLP) else
+                      (network.pooling, network.unit_mean.cpu().numpy(), network.unit_sd.cpu().numpy(),
+                       None if network.covariates is None else network.covariates.cpu().numpy()))
+            start = (type(network), network.activation, network.loss, previous.lower_, previous.upper_, weights, inputs)
         return joblib.hash((source_key(self.model), learner, self.params, self.tune, self.clip, self.seed,
-                            self.val_frac, self.lower_, self.upper_, data, __version__, torch.__version__))
+                            self.folds, self.val_frac, self.lower_, self.upper_, data, start,
+                            getattr(self, "design", "random"),
+                            __version__, torch.__version__))
 
     def _standardize(self, raw):
         return ((raw - self.center_) / self.scale_).astype(np.float32)
@@ -256,10 +300,15 @@ class Estimator:
         return self._bootstrap_points(self._point(self._X(self._raw(data, batched))), B, seed, n_jobs)
 
     def _bootstrap_points(self, points, B, seed, n_jobs="auto"):
-        # All datasets' bootstrap samples in one vectorized simulation call.
-        sims = self.model.simulate_moments(theta=np.repeat(points, B, axis=0), seed=derive_seed(seed, 7),
-                                           n_jobs=n_jobs, units=self.uses_units)
-        draws = self._point(self._X(sims.units if self.uses_units else sims.moments))
+        theta, sample_seed = np.repeat(points, B, axis=0), derive_seed(seed, 7)
+        if self.uses_units and isinstance(self.learner_, SetNet):
+            # Keep only the predicted parameters from each block of simulated units.
+            blocks = _run_chunks(self.model, theta, sample_seed, "auto", n_jobs, models=(), units=True,
+                                 transform=lambda block: self._point(self._X(block[4])))
+            draws = np.concatenate(blocks)
+        else:
+            sims = self.model.simulate_moments(theta=theta, seed=sample_seed, n_jobs=n_jobs, units=self.uses_units)
+            draws = self._point(self._X(sims.units if self.uses_units else sims.moments))
         return draws.reshape(len(points), B, -1)
 
     def summary(self, data, se="bootstrap", level=0.95, *, B=200, seed=0, batched=False, n_jobs="auto"):
@@ -337,6 +386,17 @@ class Estimator:
     def load(path, device="auto"):
         """Load an estimator saved with :meth:`save` onto ``device`` ("auto": the
         best available). Only load files you trust (they are pickles)."""
+        return Estimator._load(path, device)
+
+    @staticmethod
+    def _load(path, device="auto", legacy=True):
+        if not legacy:
+            with open(path, "rb") as f:
+                # torch.load itself tries a legacy pickle reader for files without this header.
+                if f.read(4) != b"PK\x03\x04":
+                    raise RuntimeError("Fit cache entries must use the current estimator format")
+                f.seek(0)
+                return torch.load(f, map_location="cpu", weights_only=False).to(device)
         try:
             est = torch.load(path, map_location="cpu", weights_only=False)
         except (pickle.UnpicklingError, RuntimeError):

@@ -113,7 +113,7 @@ def n_workers(n_jobs):
     return max(1, cpu_count() + 1 + n_jobs if n_jobs < 0 else n_jobs)
 
 
-def pmap(function, items, n_jobs="auto"):
+def pmap(function, items, n_jobs="auto", *, transform=None):
     """``[function(item) for item in items]``, in parallel processes when worth it.
 
     ``n_jobs="auto"`` runs the first item serially, times it, and processes the
@@ -122,22 +122,32 @@ def pmap(function, items, n_jobs="auto"):
     torch to its share of the cores so processes do not oversubscribe the CPU.
     Results keep the input order. The process pool is reused across calls: its
     start-up (workers import torch) is paid once per session.
+    With ``transform``, the caller processes results in bounded groups before
+    collecting them. Only the transformed results are kept for the whole run.
     """
     items = list(items)
+    serial = function if transform is None else lambda item: transform(function(item))
     if _IN_WORKER or len(items) <= 1 or cpu_count() <= 1:
-        return [function(item) for item in items]
+        return list(map(serial, items))
     if n_jobs == "auto":
         start = perf_counter()
         first = function(items[0])
         slow = (perf_counter() - start) * (len(items) - 1) > PARALLEL_AFTER
-        return [first, *pmap(function, items[1:], -1 if slow else 1)]
+        return [first if transform is None else transform(first),
+                *pmap(function, items[1:], -1 if slow else 1, transform=transform)]
     workers = min(n_workers(n_jobs), len(items))
     if workers <= 1:
-        return [function(item) for item in items]
+        return list(map(serial, items))
     threads = max(1, cpu_count() // workers)
-    return Parallel(n_jobs=workers, backend="loky")(
-        delayed(_with_threads)(function, item, threads) for item in items
-    )
+    with Parallel(n_jobs=workers, backend="loky") as pool:
+        if transform is None:
+            return pool(delayed(_with_threads)(function, item, threads) for item in items)
+        group_size = 2 * workers
+        results = []
+        for start in range(0, len(items), group_size):
+            group = items[start:start + group_size]
+            results.extend(map(transform, pool(delayed(_with_threads)(function, item, threads) for item in group)))
+        return results
 
 
 def _with_threads(function, item, threads):

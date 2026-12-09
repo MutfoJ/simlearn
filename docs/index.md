@@ -58,8 +58,8 @@ Two optional steps sharpen and check the answer:
 * Local refinement with automatic box choice and a check that the box did not miss the truth.
 * Evaluation: test sets over the prior, Monte Carlo studies at a fixed truth, coverage, Monte Carlo
   standard errors of every metric, learning curves, timings, plots.
-* Speed without settings: vectorized simulation on CPU or GPU in automatically sized chunks,
-  parallel processes when a simulator is slow, caching of simulations and fitted estimators.
+* [Performance options](performance.md): vectorized simulation, CPU-parallel Monte Carlo
+  refinement, caching, Sobol designs, optional compilation and CUDA mixed precision.
 
 ## Where next
 

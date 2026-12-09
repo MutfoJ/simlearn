@@ -40,6 +40,8 @@ has not improved for 30 epochs, keeping the best weights.
 | `epochs`, `patience` | 500, 30 | maximum epochs; early-stopping patience |
 | `activation` | `"relu"` | also `"gelu"` or `"tanh"` |
 | `loss` | `"mse"` | `"gaussian"` adds a second output per parameter: its variance |
+| `compile` | `False` | compile the network with `torch.compile` (see [speed](performance.md#long-runs-compile-and-mixed-precision)) |
+| `amp` | `False` | bfloat16 mixed precision on a CUDA GPU |
 
 The network predicts only the parameters by default. If you also want it to learn its own
 uncertainty, ask for the Gaussian loss (Wei and Jiang's loss C2):
@@ -80,6 +82,7 @@ est.summary(model.sample_data(seed=1))
 | `width`, `depth` | 128, 1 | the size of ρ |
 | `lr`, `batch_size`, `epochs`, `patience` | 0.001, 64, 300, 30 | training |
 | `loss` | `"mse"` | `"gaussian"` adds variance outputs, as for `nn` |
+| `compile`, `amp` | `False`, `False` | the same compilation and mixed-precision options as `nn` |
 
 The model must define `units(data)`; see [units](models.md#units-for-the-set-network). Unit
 covariates declared on the model are appended to every unit automatically.

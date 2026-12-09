@@ -8,8 +8,10 @@
 Every estimator and the benchmark see exactly the same datasets.
 """
 
+import copy
 import json
 from dataclasses import dataclass, field
+from functools import partial
 from math import ceil
 from pathlib import Path
 
@@ -17,7 +19,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .backend import Timer, derive_seed
+from .backend import Timer, derive_seed, pmap
 from .benchmarks import resolve
 from .estimator import Estimator
 from .learners import uses_units
@@ -134,10 +136,13 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
         Also refine the first ``n_refine`` datasets, each on its own box (see
         :func:`simlearn.refine`; a dict passes options, e.g. ``{"rounds": 3,
         "box": "rmse"}``). Results in ``report.refinement`` and
-        ``report.refinement_table()``. Each refined dataset costs a training.
+        ``report.refinement_table()``. Each refined dataset costs a training; on a
+        CPU the datasets are refined in parallel processes (see ``n_jobs``), so
+        their ``seconds`` are measured under that load.
     n_jobs : "auto" or int
-        CPU processes for simulation and benchmark; ``"auto"`` goes parallel only
-        when the work is slow (e.g. a per-dataset MLE or SMM benchmark).
+        CPU processes for simulation, benchmark and refinement; ``"auto"`` goes
+        parallel only when the work is slow (e.g. a per-dataset MLE or SMM
+        benchmark, or several refinements); ``1`` keeps everything serial.
     """
     ests = _as_dict(estimators)
     first = next(iter(ests.values()))
@@ -197,9 +202,9 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
         metrics.append(_metrics(tags, simulator, theta, point, ref, lo, hi, truth is None, val_rmse))
         predictions.append(_predictions(tags, simulator, theta, point, ref, sd, lo, hi))
         timings.append(_timings(tags, est, predict_seconds, bench_seconds[id(est.model)], n))
-        if refine:
+        if refine and n_refine > 0:
             refined.append(_refinements(tags, est, inputs, theta, simulator, min(n_refine, n),
-                                        {} if refine is True else dict(refine), derive_seed(seed, 94)))
+                                        {} if refine is True else dict(refine), derive_seed(seed, 94), n_jobs))
 
     config = {"kind": "test set" if truth is None else "monte carlo", "n": n, "seed": seed,
               "truth": None if truth is None else simulator.theta(truth).tolist(),
@@ -210,15 +215,19 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
                   pd.DataFrame(timings), config, pd.concat(refined, ignore_index=True) if refined else None)
 
 
-def _refinements(tags, est, inputs, theta, model, n_refine, options, seed):
+def _refinements(tags, est, inputs, theta, model, n_refine, options, seed, n_jobs="auto"):
     """Refine each of the first ``n_refine`` datasets on its own box; one row per
-    dataset × round × parameter."""
-    from .refine import refine
-
+    dataset × round × parameter. The refinements are independent: on a CPU they run
+    in parallel processes (:func:`~simlearn.backend.pmap`), on a GPU one after another."""
+    light = copy.copy(est)
+    light._train_data, light._variance = None, None   # workers do not need the training data
+    jobs = n_jobs if est.device.type == est.model.device.type == "cpu" else 1
+    options.setdefault("n_jobs", n_jobs)
+    work = partial(_refine_one, light, options=options)
+    results = pmap(work, [(inputs[i:i + 1], derive_seed(seed, i)) for i in range(n_refine)], jobs)
     frames = []
-    for i in range(n_refine):
-        result = refine(est, inputs[i:i + 1], seed=derive_seed(seed, i), **options)
-        rows = result.rounds.copy()
+    for i, result in enumerate(results):
+        rows = result.copy()
         truth = dict(zip(model.param_names, theta[i], strict=True))
         rows["truth"] = rows["parameter"].map(truth)
         rows["inside"] = (rows["lower"] <= rows["truth"]) & (rows["truth"] <= rows["upper"])
@@ -229,29 +238,37 @@ def _refinements(tags, est, inputs, theta, model, n_refine, options, seed):
     return pd.concat([pd.DataFrame([tags] * len(out)), out], axis=1)
 
 
+def _refine_one(est, item, options):
+    """One dataset's refinement rounds (a worker task: returns only the table)."""
+    from .refine import refine
+    inputs, seed = item
+    return refine(est, inputs, seed=seed, **options).rounds
+
+
 def compare(model, learners=("nn", "rf", "xgb", "ridge"), L=(1000, 5000), *, n=500, truth=None,
             benchmark=None, benchmark_options=None, params=None, tune=None, se=None, refine=None, n_refine=10,
-            seed=0, n_jobs="auto", chunk="auto", device="auto"):
+            seed=0, n_jobs="auto", chunk="auto", device="auto", design="random"):
     """Train every learner at every budget ``L`` on shared simulations and evaluate
     them all on the same test datasets.
 
     ``model`` may be a dict ``{label: Model}`` of moment-set variants of one
     simulator: with a common seed they see identical simulated data, so the
     comparison isolates the effect of the moments. ``params`` maps learner names to
-    hyperparameter overrides.
+    hyperparameter overrides. ``design="sobol"`` draws the training θ as a
+    scrambled Sobol sequence (see :meth:`Model.sample_prior`).
     """
     variants = model if isinstance(model, dict) else {type(model).__name__: model}
     budgets = sorted(set(np.atleast_1d(L).tolist()))
     ests, info = {}, {}
     units = any(uses_units(learner) for learner in learners)
     for vlabel, variant in variants.items():
-        sims = variant.simulate_moments(budgets[-1], seed, chunk=chunk, n_jobs=n_jobs, units=units)
+        sims = variant.simulate_moments(budgets[-1], seed, chunk=chunk, n_jobs=n_jobs, units=units, design=design)
         for learner in learners:
             name = learner if isinstance(learner, str) else type(learner).__name__
             for budget in budgets:
                 label = " | ".join([name] + [str(vlabel)] * (len(variants) > 1) + [f"L={budget}"] * (len(budgets) > 1))
                 ests[label] = Estimator(variant, learner, (params or {}).get(name), tune=tune,
-                                        seed=seed, device=device).fit(sims=sims[:budget])
+                                        seed=seed, device=device, design=design).fit(sims=sims[:budget])
                 info[label] = {"model": vlabel, "learner": name, "L": budget}
     report = evaluate(ests, n, truth=truth, seed=seed + 1, benchmark=benchmark,
                       benchmark_options=benchmark_options, se=se, simulator=next(iter(variants.values())),

@@ -76,12 +76,15 @@ def wants_validation(learner):
     return getattr(learner, "early_stopping", False) or getattr(learner, "uses_validation", False)
 
 
-def train_learner(learner, params, X, Y, X_val=None, Y_val=None, device="cpu", seed=0):
-    """Build and train a learner on (X, Y); the validation pairs go to learners that use them."""
+def train_learner(learner, params, X, Y, X_val=None, Y_val=None, device="cpu", seed=0, init=None):
+    """Build and train a learner on (X, Y); the validation pairs go to learners that use them.
+    ``init=(previous learner, transform)`` warm-starts learners that support it (the
+    neural networks); the others ignore it."""
     model = make_learner(learner, params, device, seed)
+    warm = {"init": init} if init is not None and isinstance(model, (MLP, SetNet)) else {}
     if X_val is not None and wants_validation(model):
-        return model.fit(X, Y, X_val, Y_val)
-    return model.fit(X, Y)
+        return model.fit(X, Y, X_val, Y_val, **warm)
+    return model.fit(X, Y, **warm)
 
 
 def fit_learner(learner, params, X, Y, device="cpu", seed=0, val_frac=0.1):
@@ -293,13 +296,15 @@ def _setnet(device, seed, **params):
 
 
 register("nn", lambda device, seed, **p: MLP(device=device, seed=seed, **p),
-         defaults=dict(width=128, depth=2, lr=2e-3, weight_decay=1e-4, batch_size="auto", epochs=500, patience=30),
+         defaults=dict(width=128, depth=2, lr=2e-3, weight_decay=1e-4, batch_size="auto", epochs=500, patience=30,
+                       compile=False, amp=False),
          space=dict(width=[32, 64, 128, 256], depth=[1, 2, 3], lr=loguniform(5e-4, 5e-3),
                     weight_decay=[0, 1e-5, 1e-4, 1e-3], batch_size=[128, 256, 512, 1024]),
          gpu=True)
 register("setnet", _setnet,
          defaults=dict(K=0, k_per_parameter=6, pooling="mean+max", unit_width=128, unit_depth=1, width=128, depth=1,
-                       lr=1e-3, weight_decay=1e-4, batch_size=64, epochs=300, patience=30),
+                       lr=1e-3, weight_decay=1e-4, batch_size=64, epochs=300, patience=30, compile=False,
+                       amp=False),
          space=dict(k_per_parameter=[4, 6, 12], pooling=["mean", "mean+max"], unit_width=[64, 128],
                     lr=loguniform(3e-4, 3e-3)),
          gpu=True, units=True)

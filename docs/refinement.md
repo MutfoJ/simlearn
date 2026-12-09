@@ -42,7 +42,9 @@ records how often this happened.
 | `level`, `inflate`, `B` | 0.99, 1.5, 200 | bootstrap box: interval level, widening factor, datasets |
 | `width` | 4 | RMSE box: half-width in validation RMSEs |
 | `edge`, `max_retries` | 0.05, 2 | edge check: tolerance and how many times to widen |
+| `warm_start` | `True` | start each extra round from the previous round's network (`nn`, `setnet`) |
 | `seed` | 0 | randomness of the extra rounds |
+| `n_jobs` | `"auto"` | CPU processes used for simulation |
 
 ```python
 refined = est.refine(data, rounds=3, L=10_000)       # two extra rounds of 10,000
@@ -51,6 +53,19 @@ refined = est.refine(data, box="rmse", width=3)
 
 Each extra round trains the same learner with the same hyperparameters. It also works for the set
 network, whose input is the units instead of the moments.
+
+## Warm start
+
+With `warm_start=True` (the default), `nn` and `setnet` reuse the previous round's weights.
+Before training, the weights are rescaled to the new box to preserve the network's predictions
+before clipping. `nn` adjusts for the new moment standardization and starts fresh if the kept
+moment columns changed. `setnet` reuses the previous unit scaling.
+
+In CPU measurements for round two using `box="rmse"`, warm starts cut MixedLogit time from
+9.1 to 6.6 seconds with `nn` and from 103 to 59 seconds with `setnet`, at similar validation loss.
+In the Probit run, small improvements reset the patience counter and increased the time from
+4.8 to 9.5 seconds at similar accuracy. Use `refine(..., warm_start=False)` to start each round
+fresh. The `warm` column of `refined.rounds` shows which rounds used the previous weights.
 
 ## Does it help on my model?
 
@@ -75,6 +90,11 @@ round with fewer simulations can be slightly worse; the table tells you which ca
 Pass options as a dict (`refine={"rounds": 3, "box": "rmse"}`) or `refine=True` for the defaults.
 The per-dataset rows (estimate, truth, box, whether the box contained the truth) are in
 `report.refinement`.
+
+The refined datasets are independent. If the estimator and simulator both use the CPU,
+`n_jobs="auto"` starts worker processes when the remaining work is estimated to take over 10
+seconds. Refinements run serially when a GPU is in use or `n_jobs=1`. For a parallel run, time the
+entire call to measure speedup. The per-dataset `seconds` include time spent sharing the CPU.
 
 ## Lower level
 

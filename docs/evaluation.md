@@ -80,6 +80,9 @@ sl.plots.learning_curve(cmp)               # accuracy against simulations
 sl.plots.time_accuracy(cmp)                # accuracy against training time
 ```
 
+`compare(..., design="sobol")` uses scrambled Sobol draws for the shared training simulations.
+`evaluate(..., refine=..., n_jobs=...)` can [refine datasets in parallel on a CPU](refinement.md#does-it-help-on-my-model).
+
 A curve that is still falling says more simulations will help. Curves that flatten at the same
 level for every learner say the moments are the limit.
 

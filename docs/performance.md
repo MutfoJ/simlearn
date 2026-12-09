@@ -22,23 +22,52 @@ back to the CPU.
 `simulate_moments` (and `fit`, which calls it) splits the work into chunks:
 
 * `chunk="auto"`: 4,096 datasets per chunk on the CPU, 32,768 on a GPU, 256 for simulators that
-  are not vectorized. Only the moments leave the device, so memory stays bounded by one chunk.
+  are not vectorized. The raw simulator output is processed one chunk at a time. The returned
+  moments and any requested units are kept in CPU memory for the full run.
 * `n_jobs="auto"`: the first chunk runs and is timed. If the rest would take more than 10 seconds
   (`sl.backend.PARALLEL_AFTER`), it is spread over all CPU cores; otherwise it stays serial,
   because starting workers costs a few seconds. `n_jobs=1` forces serial and `n_jobs=-1` all cores.
 * Every chunk has its own seed, so results are identical serial or parallel.
 
+### Sobol designs
+
+The default draws θ independently and uniformly in the box. `design="sobol"` draws a scrambled
+Sobol sequence for more even coverage. Use budgets that are powers of two to retain the sequence's
+balance. Compare validation error at the same `L` to see whether it helps your model.
+
+```python
+sims = model.simulate_moments(16_384, design="sobol")
+est = sl.Estimator(model, "nn", design="sobol").fit(sims=sims)   # refinement rounds use it too
+report = sl.compare(model, ["nn", "ridge"], L=[4_096, 16_384], design="sobol")
+```
+
+### Compiling the simulator
+
+`Model(compile=True)` (or `model.compile = True`) runs `simulate` through `torch.compile`. It can
+fuse chains of element-wise operations. Random draws and loops whose length depends on the data
+can split the compiled graph, so benchmark your simulator. Compilation needs a working backend.
+If compilation fails, simlearn warns once and restarts the simulation with the same seed.
+
+## Parallel Monte Carlo refinement
+
+`evaluate(..., refine=..., n_jobs="auto")` can refine independent datasets in parallel when the
+estimator and simulator use the CPU. `n_jobs=1` runs them serially. Time the entire call to measure
+the gain, since the per-dataset `seconds` in `report.refinement` include time spent sharing the CPU.
+
 ## Caching
 
-Simulating and training are the expensive steps. Both can be cached on disk, keyed on everything
-that affects the result: the model's code and settings, the learner, its hyperparameters, the seed,
-the box and the number of simulations. Change any of them and simlearn recomputes.
+Simulating and training are the expensive steps. Both can be cached on disk. Fit cache keys
+include the model's code and settings, the learner and its hyperparameters, the seed, training
+data or simulation settings, and any warm-start weights and scaling.
 
 ```python
 sims = model.simulate_moments(50_000, cache="sim_cache")      # reloads on the second call
 est = sl.Estimator(model, "nn").fit(L=50_000, cache="fit_cache")
 est.from_cache_                                               # True if it was loaded
 ```
+
+Cached simulations are plain arrays (`.npz`). Cached estimators are pickles that `fit` loads
+automatically. **Use a cache folder that only you can write to.**
 
 ## Saving and loading
 
@@ -72,6 +101,23 @@ Evaluation reports save as plain CSV and JSON: `report.save("results/run1")` and
 5. **Try cheap learners first.** `ridge` and `lgbm` train in seconds. `compare` shows whether `nn`
    is worth its cost on your model.
 6. **On a GPU, use large budgets.** Simulation in chunks of 32,768 makes 200,000 simulations cheap.
+
+## Long runs: compile and mixed precision
+
+Two learner options for `nn` and `setnet`, off by default because they only pay off on long runs:
+
+| option | what it does | worth it when |
+|---|---|---|
+| `compile=True` | compiles the network with `torch.compile` | runs long enough to make up the initial compilation cost |
+| `amp=True` | trains and predicts in bfloat16 mixed precision on a CUDA GPU | hardware with fast bfloat16 math, especially for `setnet` |
+
+```python
+est = sl.Estimator(model, "setnet", {"compile": True, "amp": True}).fit(L=30_000)
+```
+
+Like the compiled simulator, `compile=True` falls back to normal execution, with a warning, where
+compiling is unavailable. Saved estimators drop the compiled version and compile again after
+loading.
 
 ## A timing breakdown
 

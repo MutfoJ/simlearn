@@ -46,9 +46,9 @@ silicon for the networks) are used automatically. Details: [install](docs/instal
 * **Evaluation built in.** Test sets over the prior, Monte Carlo studies at a fixed truth,
   coverage, Monte Carlo standard errors of every metric, classical benchmarks (OLS, MLE, GMM, or
   generic SMM), learning curves, timings and plots.
-* **Fast without settings.** Vectorized simulation on CPU or GPU in automatically sized chunks,
-  parallel processes when a simulator is slow, caching of simulations and fitted estimators,
-  estimators that save on a GPU and load on a laptop.
+* **Performance options.** Vectorized simulation, CPU-parallel Monte Carlo refinement, and caching
+  of simulations and fitted estimators. Optional scrambled Sobol draws, `torch.compile`, and CUDA
+  mixed precision. See [performance](docs/performance.md).
 
 ## Write a model
 

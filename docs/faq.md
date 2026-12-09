@@ -75,6 +75,8 @@ est.summary(many, batched=True)          # one block of rows per dataset
 ## Is loading a saved estimator safe?
 
 Saved estimators are pickles, which can run code when loaded. Only load files you made or trust.
+`fit(cache=...)` automatically loads estimator pickles, so use a cache directory only you can
+write to. Cached simulations are stored separately as `.npz` arrays.
 
 ## How do I cite it?
 

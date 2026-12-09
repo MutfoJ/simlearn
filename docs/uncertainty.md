@@ -40,6 +40,9 @@ The bootstrap needs no extra training, works for every learner, and stays valid 
 draws = est.bootstrap(data, B=1000)        # [datasets, B, parameters]
 ```
 
+For `setnet`, bootstrap simulation and prediction run in chunks. Only the parameter draws are
+kept for the full run, which reduces peak memory when many datasets are bootstrapped together.
+
 ## Posterior standard deviation
 
 The learner estimates E[θ | moments], the mean of θ among simulations with your moments. The

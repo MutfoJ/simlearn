@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0
+
+### New
+
+* `nn` and `setnet` accept `compile=True` for `torch.compile` and `amp=True` for CUDA bfloat16
+  mixed precision. `Model(compile=True)` compiles the simulator. Compilation falls back to
+  eager execution with a warning when unavailable.
+* `design="sobol"` draws training parameters from a scrambled Sobol sequence in
+  `Model.sample_prior`, `Model.simulate_moments`, `Estimator` and `compare`.
+
+### Changed
+
+* Local refinement warm-starts `nn` and `setnet` from the previous round by default. It adjusts
+  the weights for the new box, records `warm` in the round table and accepts `warm_start=False`.
+* `evaluate(..., refine=...)` can refine independent datasets in parallel on the CPU.
+* Neural predictions run under PyTorch inference mode.
+* The SetNet bootstrap predicts in chunks and retains the parameter draws, reducing peak memory
+  for batched bootstrap intervals.
+
+### Fixed
+
+* Automatic fit-cache loading accepts the current estimator format. Explicit `Estimator.load`
+  still supports older estimator files. Use a private cache directory because estimators contain
+  pickles.
+* Fit cache keys distinguish cold starts from warm starts and account for the source network's
+  weights and scaling.
+
 ## 0.4.0
 
 ### New

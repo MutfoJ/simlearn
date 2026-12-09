@@ -8,7 +8,19 @@ Both predict one value per parameter (squared-error loss, so they learn
 E[θ | data]). ``loss="gaussian"`` adds a variance output per parameter, trained
 with the Gaussian negative log-likelihood (Wei & Jiang's loss C2), for learned
 posterior standard deviations.
+
+Options for long runs (both off by default): ``compile=True`` compiles the
+network with :func:`torch.compile` (falls back to normal execution, with a
+warning, where compiling is unavailable); ``amp=True`` trains and predicts in
+bfloat16 mixed precision on a CUDA GPU (ignored elsewhere).
+
+Warm start: ``fit(..., init=(previous, transform))`` starts from a previous
+network's weights (local refinement does this between rounds); see
+:meth:`_Network.warm_start`.
 """
+
+import contextlib
+import warnings
 
 import numpy as np
 import torch
@@ -39,18 +51,90 @@ def to_device(array, device, dtype=None):
         return tensor
 
 
+class _Compiled:
+    """A module compiled with :func:`torch.compile` on first use; if compiling or
+    running the compiled version fails, it warns once and runs the module as is."""
+
+    def __init__(self, module):
+        self.module, self.compiled, self.failed = module, None, False
+
+    def __call__(self, x):
+        if not self.failed:
+            try:
+                if self.compiled is None:
+                    self.compiled = torch.compile(self.module, dynamic=True)
+                return self.compiled(x)
+            except Exception as error:  # no C++ compiler / Triton, unsupported op...
+                self.failed = True
+                warnings.warn(f"torch.compile is unavailable here ({type(error).__name__}); "
+                              "running without compiling", stacklevel=3)
+        return self.module(x)
+
+
 class _Network:
     """Shared training: AdamW, learning rate halved on plateaus, mini-batches,
     early stopping on the validation loss (the best weights are kept)."""
 
     early_stopping = True
 
-    def __init__(self, lr, weight_decay, batch_size, epochs, patience, activation, loss, device, seed):
+    def __init__(self, lr, weight_decay, batch_size, epochs, patience, activation, loss, device, seed,
+                 compile=False, amp=False):
         if loss not in ("mse", "gaussian"):
             raise ValueError("loss must be 'mse' or 'gaussian'")
         self.lr, self.weight_decay, self.batch_size = lr, weight_decay, batch_size
         self.epochs, self.patience, self.activation, self.loss = epochs, patience, activation, loss
-        self.device, self.seed = torch.device(device), seed
+        self.device, self.seed, self.compile, self.amp = torch.device(device), seed, compile, amp
+        self._runners = {}
+
+    def __getstate__(self):  # compiled functions do not pickle: recompiled after loading
+        state = self.__dict__.copy()
+        state["_runners"] = {}
+        return state
+
+    def _run(self, name):
+        """The module ``name`` (an attribute), compiled if ``compile=True``."""
+        module = getattr(self, name)
+        if not getattr(self, "compile", False):
+            return module
+        runner = self._runners.get(name)
+        if runner is None or runner.module is not module:
+            runner = self._runners[name] = _Compiled(module)
+        return runner
+
+    def _autocast(self):
+        """bfloat16 mixed precision on CUDA when ``amp=True``; otherwise a no-op."""
+        if getattr(self, "amp", False) and self.device.type == "cuda":
+            return torch.autocast("cuda", dtype=torch.bfloat16)
+        return contextlib.nullcontext()
+
+    def warm_start(self, previous, transform):
+        """Copy ``previous``'s weights into this freshly built network, adjusted so
+        that it starts out computing exactly the previous function in the new
+        coordinates. ``transform`` holds ``out_scale``/``out_shift`` (new unit θ =
+        scale × old unit θ + shift, per parameter) and, for moment learners,
+        ``in_scale``/``in_shift`` (old standardized input = scale × new + shift).
+        Returns False (and changes nothing) if the networks do not match."""
+        if (type(previous) is not type(self) or previous.loss != self.loss
+                or previous.activation != self.activation or not self._compatible_inputs(previous, transform)):
+            return False
+        mods, prev = self._modules(), previous._modules()
+        if len(mods) != len(prev) or any(
+                {k: v.shape for k, v in a.state_dict().items()} != {k: v.shape for k, v in b.state_dict().items()}
+                for a, b in zip(mods, prev, strict=True)):
+            return False
+        with torch.no_grad():
+            for m, p in zip(mods, prev, strict=True):
+                m.load_state_dict(p.state_dict())
+            self._copy_inputs(previous, transform)
+            last = [layer for layer in mods[-1] if isinstance(layer, nn.Linear)][-1]
+            a = torch.as_tensor(transform["out_scale"], dtype=torch.float32, device=self.device)
+            b = torch.as_tensor(transform["out_shift"], dtype=torch.float32, device=self.device)
+            p = len(a)
+            last.weight[:p] *= a[:, None]
+            last.bias[:p] = a * last.bias[:p] + b
+            if self.loss == "gaussian":            # log-variance outputs: var scales by a²
+                last.bias[p:] += 2 * torch.log(a)
+        return True
 
     @property
     def has_variance(self):
@@ -80,7 +164,9 @@ class _Network:
     def _batched(self, X, size=None):
         """Network output for every row of X, ``size`` rows at a time (bounded memory)."""
         size = size or len(X)
-        return torch.cat([self._forward(X[i:i + size].to(self.device)) for i in range(0, len(X), size)])
+        with self._autocast():
+            out = [self._forward(X[i:i + size].to(self.device)) for i in range(0, len(X), size)]
+        return torch.cat(out).float()
 
     def _train(self, X, Y, X_val, Y_val, batch, val_chunk=None):
         modules = self._modules()
@@ -97,7 +183,9 @@ class _Network:
             for idx in torch.randperm(len(X), generator=gen, device=X.device).split(batch):
                 opt.zero_grad(set_to_none=True)
                 target = Y[idx.to(Y.device)]
-                loss = self._criterion(self._forward(X[idx].to(self.device, non_blocking=True)), target)
+                with self._autocast():
+                    output = self._forward(X[idx].to(self.device, non_blocking=True))
+                loss = self._criterion(output.float(), target)
                 loss.backward()
                 opt.step()
                 total += loss.detach() * len(idx)
@@ -123,7 +211,7 @@ class _Network:
         return self
 
     def _outputs(self, X, chunk=None):
-        with torch.no_grad():
+        with torch.inference_mode():
             return self._split(self._batched(torch.as_tensor(np.asarray(X)), chunk))
 
     def predict(self, X):
@@ -158,21 +246,36 @@ class MLP(_Network):
     _predict_chunk = 65_536
 
     def __init__(self, width=128, depth=2, lr=2e-3, weight_decay=1e-4, batch_size="auto", epochs=500,
-                 patience=30, activation="relu", loss="mse", device="cpu", seed=0):
-        super().__init__(lr, weight_decay, batch_size, epochs, patience, activation, loss, device, seed)
+                 patience=30, activation="relu", loss="mse", compile=False, amp=False, device="cpu", seed=0):
+        super().__init__(lr, weight_decay, batch_size, epochs, patience, activation, loss, device, seed,
+                         compile, amp)
         self.width, self.depth = width, depth
 
     def _modules(self):
         return [self.net]
 
     def _forward(self, x):
-        return self.net(x.float())
+        return self._run("net")(x.float())
 
-    def fit(self, X, Y, X_val=None, Y_val=None):
+    def _compatible_inputs(self, previous, transform):
+        return "in_scale" in transform
+
+    def _copy_inputs(self, previous, transform):
+        """Fold the change of moment standardization into the first layer."""
+        s = torch.as_tensor(transform["in_scale"], dtype=torch.float32, device=self.device)
+        t = torch.as_tensor(transform["in_shift"], dtype=torch.float32, device=self.device)
+        first = self.net[0]
+        first.bias.add_(first.weight @ t)
+        first.weight.mul_(s[None, :])
+
+    def fit(self, X, Y, X_val=None, Y_val=None, init=None):
+        """Train on (X, Y), early-stopping on (X_val, Y_val). ``init=(previous, transform)``
+        starts from a previous MLP's weights (see :meth:`warm_start`)."""
         with torch.random.fork_rng(devices=[]):  # seeded initial weights, global RNG untouched
             torch.manual_seed(self.seed)
             self.net = mlp(X.shape[1], self.width, self.depth, self._n_out(Y.shape[1]), self.activation)
         self.net.to(self.device)
+        self.warm_started_ = bool(init is not None and self.warm_start(*init))
         X, Y = to_device(X, self.device, torch.float32), torch.as_tensor(Y, dtype=torch.float32, device=self.device)
         if X_val is not None:
             X_val = to_device(X_val, self.device, torch.float32)
@@ -210,8 +313,9 @@ class SetNet(_Network):
 
     def __init__(self, K=0, k_per_parameter=6, pooling="mean+max", unit_width=128, unit_depth=1, width=128,
                  depth=1, lr=1e-3, weight_decay=1e-4, batch_size=64, epochs=300, patience=30, activation="relu",
-                 loss="mse", covariates=None, device="cpu", seed=0):
-        super().__init__(lr, weight_decay, batch_size, epochs, patience, activation, loss, device, seed)
+                 loss="mse", covariates=None, compile=False, amp=False, device="cpu", seed=0):
+        super().__init__(lr, weight_decay, batch_size, epochs, patience, activation, loss, device, seed,
+                         compile, amp)
         pooling = pooling.replace(" ", "")
         if pooling not in ("mean", "max", "mean+max"):
             raise ValueError("pooling must be 'mean', 'max' or 'mean+max'")
@@ -233,11 +337,25 @@ class SetNet(_Network):
         return x
 
     def _forward(self, x):
-        h = self.phi((self._units(x) - self.unit_mean) / self.unit_sd)          # [B, n, K]
+        h = self._run("phi")((self._units(x) - self.unit_mean) / self.unit_sd)          # [B, n, K]
         pooled = {"mean": [h.mean(1)], "max": [h.amax(1)], "mean+max": [h.mean(1), h.amax(1)]}[self.pooling]
-        return self.rho(torch.cat(pooled, dim=1))
+        return self._run("rho")(torch.cat(pooled, dim=1))
 
-    def fit(self, X, Y, X_val=None, Y_val=None):
+    def _compatible_inputs(self, previous, transform):
+        if self.pooling != previous.pooling:
+            return False
+        if self.covariates is None or previous.covariates is None:
+            return self.covariates is previous.covariates
+        return torch.equal(self.covariates, previous.covariates.to(self.device))
+
+    def _copy_inputs(self, previous, transform):
+        """Keep the previous network's unit scaling, so φ sees the same inputs."""
+        self.unit_mean = previous.unit_mean.to(self.device)
+        self.unit_sd = previous.unit_sd.to(self.device)
+
+    def fit(self, X, Y, X_val=None, Y_val=None, init=None):
+        """Train on units X [datasets, n, d]. ``init=(previous, transform)`` starts
+        from a previous SetNet's weights and unit scaling (see :meth:`warm_start`)."""
         X = to_device(X, self.device)                       # compact dtype; converted batch by batch
         Y = torch.as_tensor(Y, dtype=torch.float32, device=self.device)
         if X_val is not None:
@@ -253,4 +371,5 @@ class SetNet(_Network):
             self.rho = mlp(n_pooled, self.width, self.depth, self._n_out(Y.shape[1]), self.activation)
         self.phi.to(self.device)
         self.rho.to(self.device)
+        self.warm_started_ = bool(init is not None and self.warm_start(*init))
         return self._train(X, Y, X_val, Y_val, self.batch_size, val_chunk=256)

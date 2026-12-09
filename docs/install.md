@@ -16,7 +16,7 @@ Check that it works, and which device it will use:
 
 ```python
 import simlearn as sl
-print(sl.__version__, sl.get_device())      # e.g. 0.4.0 cpu
+print(sl.__version__, sl.get_device())      # e.g. 0.5.0 cpu
 ```
 
 ## Choose your PyTorch

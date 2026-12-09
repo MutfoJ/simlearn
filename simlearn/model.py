@@ -4,6 +4,7 @@
 import copy
 import inspect
 import warnings
+import weakref
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -38,6 +39,12 @@ class Model:
       almost no information (nobody buys, everybody searches...); they are
       dropped before training.
 
+    ``Model(compile=True)`` (or ``model.compile = True``) runs ``simulate`` through
+    :func:`torch.compile`: fewer passes over memory for long chains of element-wise
+    steps, mostly worth it on a GPU. Random draws and loops that depend on the data
+    split the compiled graph, so the gain varies; where compiling is unavailable it
+    warns and runs normally.
+
     Set ``vectorized = False`` if ``simulate`` can only handle one parameter vector
     at a time: it then receives a ``[p]`` tensor and returns unbatched arrays.
 
@@ -56,11 +63,14 @@ class Model:
     truth: dict | None = None
     vectorized = True
     unit_covariates = None
+    compile = False
 
-    def __init__(self, device="auto", dtype=torch.float32):
+    def __init__(self, device="auto", dtype=torch.float32, compile=None):
         if not self.params:
             raise ValueError("Declare params = {name: (low, high), ...} on the model")
         self.device, self.dtype = get_device(device), dtype
+        if compile is not None:
+            self.compile = bool(compile)
         self.param_names = list(self.params)
         bounds = np.asarray(list(self.params.values()), dtype=float)
         self.lower, self.upper = bounds[:, 0], bounds[:, 1]
@@ -120,9 +130,11 @@ class Model:
         """Map [0, 1] box coordinates back to parameters."""
         return self.lower + np.asarray(unit, dtype=float) * self.width
 
-    def sample_prior(self, L, seed=0):
-        """``[L, p]`` draws from the uniform prior box."""
-        return self.from_unit(np.random.default_rng(derive_seed(seed, 0)).random((L, len(self.lower))))
+    def sample_prior(self, L, seed=0, design="random"):
+        """``[L, p]`` draws from the uniform prior box: independent uniform draws
+        (``design="random"``) or a scrambled Sobol sequence (``"sobol"``), which
+        covers the box more evenly, so the same accuracy needs fewer simulations."""
+        return self.from_unit(unit_draws(L, len(self.lower), seed, design))
 
     def theta(self, values=None):
         """Parameter vector from a dict, a sequence, or (default) the model's truth."""
@@ -139,12 +151,22 @@ class Model:
     # -- simulation ----------------------------------------------------------------
     def simulate_batch(self, theta, seed=0):
         """Simulate one dataset per row of ``theta`` (``[B, p]``); returns a dict."""
-        rng = self.rng(seed)
         theta = self.tensor(np.atleast_2d(theta))
+        compiled = _compiled(self)
+        if compiled is not None:
+            try:
+                return self._simulate_with(compiled, theta, self.rng(seed))
+            except torch.cuda.OutOfMemoryError:
+                raise   # let the caller retry with a smaller chunk
+            except Exception as error:  # no C++ compiler / Triton, unsupported operation...
+                _compile_failed(self, error)   # then simulate normally, from a fresh generator
+        return self._simulate_with(self.simulate, theta, self.rng(seed))
+
+    def _simulate_with(self, simulate, theta, rng):
         with torch.no_grad():
             if self.vectorized:
-                return self.simulate(theta, rng)
-            rows = [self.simulate(row, rng) for row in theta]
+                return simulate(theta, rng)
+            rows = [simulate(row, rng) for row in theta]
             return {k: torch.stack([self.tensor(r[k]) for r in rows]) for k in rows[0]}
 
     def sample_data(self, theta=None, seed=0, n_datasets=None):
@@ -190,7 +212,7 @@ class Model:
         return M.build()
 
     def simulate_moments(self, L=None, seed=0, *, theta=None, chunk="auto", n_jobs="auto", cache=None,
-                         units=False):
+                         units=False, design="random"):
         """Simulate training pairs: draw θ from the prior (or use ``theta``),
         simulate one dataset per θ and compute its moments (and, with
         ``units=True``, keep its units for the set network).
@@ -205,7 +227,9 @@ class Model:
         ``cache="dir"`` stores the result and reloads it when called again with
         identical settings.
         """
-        theta = self.sample_prior(L, seed) if theta is None else np.atleast_2d(np.asarray(theta, float))
+        if theta is None:
+            theta = self.sample_prior(L, seed) if design == "random" else self.sample_prior(L, seed, design=design)
+        theta = np.atleast_2d(np.asarray(theta, float))
         if units and not self.has_units:
             raise ValueError(f"{type(self).__name__} has no units(data) method")
         size = resolve_chunk(self, chunk)
@@ -214,16 +238,7 @@ class Model:
             if path.exists():
                 return Simulations.load(path)
         with Timer(self.device) as timer:
-            while True:
-                try:
-                    outputs = _simulate_chunks(self, theta, seed, size, n_jobs, units=units)
-                    break
-                except torch.cuda.OutOfMemoryError:
-                    if chunk != "auto" or size <= 256:
-                        raise
-                    torch.cuda.empty_cache()
-                    size //= 2
-                    warnings.warn(f"GPU out of memory: retrying with chunk={size}", stacklevel=2)
+            outputs = _run_chunks(self, theta, seed, chunk, n_jobs, units=units)
         moments = np.concatenate([out[0][0] for out in outputs])
         names = outputs[0][1][0]
         unit_array = np.concatenate([out[4] for out in outputs]) if units else None
@@ -231,6 +246,49 @@ class Model:
         if cache is not None:
             sims.save(path)
         return sims
+
+
+def unit_draws(L, p, seed=0, design="random"):
+    """``[L, p]`` points in the unit cube: uniform draws or scrambled Sobol."""
+    if design == "random":
+        return np.random.default_rng(derive_seed(seed, 0)).random((L, p))
+    if design == "sobol":
+        from scipy.stats import qmc
+        m = max(0, int(np.ceil(np.log2(max(L, 1)))))   # whole 2^m blocks keep Sobol's balance
+        return qmc.Sobol(p, scramble=True, seed=derive_seed(seed, 0)).random_base2(m)[:L]
+    raise ValueError("design must be 'random' or 'sobol'")
+
+
+_COMPILED = weakref.WeakKeyDictionary()  # model -> compiled simulate, or False (kept out of vars(model))
+
+
+def _call_simulate(model, theta, rng):
+    return model.simulate(theta, rng)
+
+
+def _compiled(model):
+    """The compiled ``model.simulate`` if ``model.compile`` and compiling works, else None."""
+    if not getattr(model, "compile", False):
+        return None
+    try:
+        entry = _COMPILED.get(model)
+    except TypeError:                     # an unhashable model: skip compiling
+        return None
+    if entry is None:
+        try:
+            # A bound method would keep the model alive through the cache value.
+            entry = _COMPILED[model] = torch.compile(_call_simulate, dynamic=True)
+        except Exception as error:
+            _compile_failed(model, error)
+            return None
+    return partial(entry, model) if entry else None
+
+
+def _compile_failed(model, error):
+    """Remember that compiling failed for ``model`` and warn once."""
+    _COMPILED[model] = False
+    warnings.warn(f"torch.compile is unavailable for {type(model).__name__}.simulate "
+                  f"({type(error).__name__}); simulating without compiling", stacklevel=3)
 
 
 def _move(value, device):
@@ -267,7 +325,21 @@ def compact(values):
     return values.to(torch.float32).cpu().numpy()
 
 
-def _simulate_chunks(simulator, theta, seed, chunk, n_jobs, models=None, benchmark=None, units=False):
+def _run_chunks(simulator, theta, seed, chunk, n_jobs, **options):
+    """Run simulation, reducing the automatic chunk size if GPU memory runs out."""
+    size = resolve_chunk(simulator, chunk)
+    while True:
+        try:
+            return _simulate_chunks(simulator, theta, seed, size, n_jobs, **options)
+        except torch.cuda.OutOfMemoryError:
+            if chunk != "auto" or size <= 256:
+                raise
+            torch.cuda.empty_cache()
+            size //= 2
+            warnings.warn(f"GPU out of memory: retrying with chunk={size}", stacklevel=3)
+
+
+def _simulate_chunks(simulator, theta, seed, chunk, n_jobs, models=None, benchmark=None, units=False, transform=None):
     """Simulate ``theta`` in blocks of ``chunk`` rows (in parallel processes on CPU).
 
     Each block returns ``(matrices, names, estimates, seconds, units)`` with one
@@ -279,14 +351,15 @@ def _simulate_chunks(simulator, theta, seed, chunk, n_jobs, models=None, benchma
     blocks = [(theta[s:s + chunk], derive_seed(seed, 1, i))
               for i, s in enumerate(range(0, len(theta), chunk))]
     jobs = 1 if simulator.device.type == "cuda" else n_jobs
-    work = partial(_chunk, simulator, models=models or (simulator,), benchmark=benchmark, units=units)
-    return pmap(work, blocks, jobs)
+    work = partial(_chunk, simulator, models=(simulator,) if models is None else models,
+                   benchmark=benchmark, units=units)
+    return pmap(work, blocks, jobs, transform=transform)
 
 
 def _chunk(simulator, block, models, benchmark=None, units=False):
     theta, seed = block
     data = simulator.simulate_batch(theta, seed)
-    matrices, names = zip(*(m.moment_matrix(data, batched=True) for m in models), strict=True)
+    matrices, names = zip(*(m.moment_matrix(data, batched=True) for m in models), strict=True) if models else ((), ())
     estimates, seconds = [], []
     if benchmark is not None:  # one benchmark per model: e.g. GMM depends on the moment set
         for m in models:
