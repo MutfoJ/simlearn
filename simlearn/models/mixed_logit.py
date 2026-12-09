@@ -24,6 +24,7 @@ class MixedLogit(Model):
         self.truth.update(beta_mean=0.7, beta_sd=0.85)
         super().__init__(**kwargs)
         self.x = self.rng(seed).normal(n, periods, n_alternatives)
+        self.unit_covariates = self.x.reshape(n, -1).cpu().numpy()                 # each person's x, [n, T·J]
 
     def simulate(self, theta, rng):
         B = len(theta)
@@ -41,6 +42,12 @@ class MixedLogit(Model):
         person = excess.mean(-1)
         M.mean(person, "chosen_x").var(person, "chosen_x")                         # heterogeneity across people
         M.mean(excess[:, :, 1:] * excess[:, :, :-1], "chosen_x_persistence")      # persistence over time
+
+    def units(self, data):
+        """For the set network: one row per person, their choices one-hot over
+        periods × alternatives, [B, n, T·J] (0/1, stored as uint8)."""
+        y = data["choice"]
+        return torch.nn.functional.one_hot(y.long(), self.J).flatten(2)
 
     def benchmark(self, data, R=100, seed=0):
         """SMLE with R antithetic draws of β_i and an analytic gradient."""

@@ -4,11 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simlearn"
-version = "0.3.2"
+dynamic = ["version"]
 description = "Simulation-based learned estimation of structural models"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Dragos Florin Vasile" }, { name = "Alan Wong" }]
+keywords = ["structural estimation", "simulation-based inference", "econometrics", "neural networks"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
 dependencies = [
   "numpy>=1.24",
   "scipy>=1.10",
@@ -21,9 +27,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-boost = ["xgboost>=2.0", "lightgbm>=4.0", "catboost>=1.2"]
+boost = ["xgboost>=2.0", "lightgbm>=4.0"]
+docs = ["markdown>=3.5", "pygments>=2.15"]
 dev = ["pytest>=7", "nbclient", "nbformat", "ipykernel", "ruff"]
-all = ["simlearn[boost,dev]"]
+all = ["simlearn[boost,docs,dev]"]
+
+[project.urls]
+Documentation = "https://simlearn-docs.vercel.app"
+Source = "https://github.com/MutfoJ/simlearn"
+
+[tool.setuptools.dynamic]
+version = { attr = "simlearn._version.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["simlearn*"]

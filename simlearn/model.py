@@ -27,8 +27,16 @@ class Model:
       :class:`~simlearn.moments.MomentBuilder` ``M`` (or return a ``[B, k]``
       tensor, or set ``moments = "auto"``);
 
-    and optionally ``truth`` (for Monte Carlo studies) and ``benchmark(data)``,
-    a classical estimator (OLS, MLE, GMM...) returning a ``[B, p]`` array.
+    and optionally
+
+    * ``truth`` (for Monte Carlo studies);
+    * ``benchmark(data)``: a classical estimator (OLS, MLE, GMM...) returning ``[B, p]``;
+    * ``units(data)``: the raw data as ``[B, n, d]``, one row per independent unit
+      (consumer, firm...), for the set network; ``unit_covariates`` (``[n, c]``)
+      are fixed unit characteristics appended to every dataset's units;
+    * ``corner_cases(moments)``: a boolean mask of simulated datasets that carry
+      almost no information (nobody buys, everybody searches...); they are
+      dropped before training.
 
     Set ``vectorized = False`` if ``simulate`` can only handle one parameter vector
     at a time: it then receives a ``[p]`` tensor and returns unbatched arrays.
@@ -47,6 +55,7 @@ class Model:
     params: dict = {}
     truth: dict | None = None
     vectorized = True
+    unit_covariates = None
 
     def __init__(self, device="auto", dtype=torch.float32):
         if not self.params:
@@ -67,6 +76,18 @@ class Model:
 
     def benchmark(self, data):
         raise NotImplementedError(f"{type(self).__name__} has no benchmark; try benchmark='smm'")
+
+    def units(self, data):
+        raise NotImplementedError(f"{type(self).__name__} has no units(data): the set network needs it")
+
+    def corner_cases(self, moments):
+        """Datasets to drop before training (``moments`` is a DataFrame with the
+        moment names as columns). Default: none."""
+        return None
+
+    @property
+    def has_units(self):
+        return type(self).units is not Model.units
 
     # -- small helpers -------------------------------------------------------------
     @property
@@ -149,6 +170,14 @@ class Model:
             matrix, names = self._moments(data, size)
         return matrix.detach().cpu().numpy().astype(np.float32), names
 
+    def unit_matrix(self, data, batched=False):
+        """Units of observed data → numpy ``[B, n, d]`` (compact dtype, see :func:`compact`)."""
+        data = {k: torch.as_tensor(v, device=self.device) for k, v in data.items()}
+        if not batched:
+            data = {k: v.unsqueeze(0) for k, v in data.items()}
+        with torch.no_grad():
+            return compact(self.units(data))
+
     def _moments(self, data, size):
         M = MomentBuilder(size, self.device, self.dtype)
         if self.moments == "auto":
@@ -160,9 +189,11 @@ class Model:
                 M.add(out, "m")
         return M.build()
 
-    def simulate_moments(self, L=None, seed=0, *, theta=None, chunk="auto", n_jobs="auto", cache=None):
+    def simulate_moments(self, L=None, seed=0, *, theta=None, chunk="auto", n_jobs="auto", cache=None,
+                         units=False):
         """Simulate training pairs: draw θ from the prior (or use ``theta``),
-        simulate one dataset per θ and compute its moments.
+        simulate one dataset per θ and compute its moments (and, with
+        ``units=True``, keep its units for the set network).
 
         Work is split into chunks of ``chunk`` datasets, each with its own seed,
         so results are reproducible for a given ``(seed, chunk)`` whatever
@@ -175,15 +206,17 @@ class Model:
         identical settings.
         """
         theta = self.sample_prior(L, seed) if theta is None else np.atleast_2d(np.asarray(theta, float))
+        if units and not self.has_units:
+            raise ValueError(f"{type(self).__name__} has no units(data) method")
         size = resolve_chunk(self, chunk)
         if cache is not None:
-            path = Path(cache) / f"{_cache_key(self, theta, seed, size)}.npz"
+            path = Path(cache) / f"{_cache_key(self, theta, seed, size, units)}.npz"
             if path.exists():
                 return Simulations.load(path)
         with Timer(self.device) as timer:
             while True:
                 try:
-                    outputs = _simulate_chunks(self, theta, seed, size, n_jobs)
+                    outputs = _simulate_chunks(self, theta, seed, size, n_jobs, units=units)
                     break
                 except torch.cuda.OutOfMemoryError:
                     if chunk != "auto" or size <= 256:
@@ -193,7 +226,8 @@ class Model:
                     warnings.warn(f"GPU out of memory: retrying with chunk={size}", stacklevel=2)
         moments = np.concatenate([out[0][0] for out in outputs])
         names = outputs[0][1][0]
-        sims = Simulations(theta, moments, names, list(self.param_names), timer.seconds)
+        unit_array = np.concatenate([out[4] for out in outputs]) if units else None
+        sims = Simulations(theta, moments, names, list(self.param_names), timer.seconds, unit_array)
         if cache is not None:
             sims.save(path)
         return sims
@@ -218,22 +252,38 @@ def resolve_chunk(model, chunk):
     return 32768 if model.device.type == "cuda" else 4096
 
 
-def _simulate_chunks(simulator, theta, seed, chunk, n_jobs, models=None, benchmark=None):
+def compact(values):
+    """Units as a compact numpy array: ``uint8`` when every value is an integer in
+    0…255 (choices, counts, positions: 4× less memory), ``float32`` otherwise."""
+    values = values.detach() if torch.is_tensor(values) else torch.as_tensor(values)
+    if values.numel():
+        if values.dtype == torch.bool:
+            return values.to(torch.uint8).cpu().numpy()
+        in_range = (values >= 0) & (values <= 255)
+        if values.is_floating_point():
+            in_range &= values == values.round()
+        if bool(in_range.all()):
+            return values.to(torch.uint8).cpu().numpy()
+    return values.to(torch.float32).cpu().numpy()
+
+
+def _simulate_chunks(simulator, theta, seed, chunk, n_jobs, models=None, benchmark=None, units=False):
     """Simulate ``theta`` in blocks of ``chunk`` rows (in parallel processes on CPU).
 
-    Each block returns ``(matrices, names, estimates, seconds)`` with one entry
-    per model in ``models`` (default: the simulator itself; several models =
+    Each block returns ``(matrices, names, estimates, seconds, units)`` with one
+    entry per model in ``models`` (default: the simulator itself; several models =
     several moment sets of the *same* data): its moment matrix and names and,
-    if ``benchmark`` is given, that model's benchmark estimates and their time.
+    if ``benchmark`` is given, that model's benchmark estimates and their time;
+    ``units`` is the simulator's unit array if requested, else None.
     """
     blocks = [(theta[s:s + chunk], derive_seed(seed, 1, i))
               for i, s in enumerate(range(0, len(theta), chunk))]
     jobs = 1 if simulator.device.type == "cuda" else n_jobs
-    work = partial(_chunk, simulator, models=models or (simulator,), benchmark=benchmark)
+    work = partial(_chunk, simulator, models=models or (simulator,), benchmark=benchmark, units=units)
     return pmap(work, blocks, jobs)
 
 
-def _chunk(simulator, block, models, benchmark=None):
+def _chunk(simulator, block, models, benchmark=None, units=False):
     theta, seed = block
     data = simulator.simulate_batch(theta, seed)
     matrices, names = zip(*(m.moment_matrix(data, batched=True) for m in models), strict=True)
@@ -244,22 +294,33 @@ def _chunk(simulator, block, models, benchmark=None):
                 out = benchmark(m, data)
             estimates.append((out.detach().cpu().numpy() if torch.is_tensor(out) else np.asarray(out)).astype(float))
             seconds.append(timer.seconds)
-    return matrices, names, estimates, seconds
+    unit_array = None
+    if units:
+        with torch.no_grad():
+            unit_array = compact(simulator.units(data))
+    return matrices, names, estimates, seconds, unit_array
 
 
-def _cache_key(model, theta, seed, chunk):
+def source_key(model):
+    """The model's code and settings, for cache keys: editing the class or
+    changing an attribute gives a new key."""
     try:
         source = inspect.getsource(type(model))
     except (OSError, TypeError):
         source = type(model).__qualname__
     state = {k: v.cpu().numpy() if torch.is_tensor(v) else v for k, v in vars(model).items()}
     state["device"], state["dtype"] = str(model.device), str(model.dtype)
-    return joblib.hash((source, state, theta, seed, chunk, torch.__version__))
+    return source, state
+
+
+def _cache_key(model, theta, seed, chunk, units=False):
+    return joblib.hash((source_key(model), theta, seed, chunk, bool(units), torch.__version__))
 
 
 @dataclass
 class Simulations:
-    """Simulated training pairs: parameters ``theta [L, p]`` and ``moments [L, k]``.
+    """Simulated training pairs: parameters ``theta [L, p]`` and ``moments [L, k]``,
+    plus ``units [L, n, d]`` when simulated with ``units=True`` (set network).
 
     Simulate once and reuse the same pairs for every learner. Slicing
     (``sims[:1000]``) gives a smaller training set; ``seconds`` is prorated.
@@ -270,6 +331,7 @@ class Simulations:
     moment_names: list
     param_names: list
     seconds: float = 0.0
+    units: np.ndarray | None = None
 
     def __len__(self):
         return len(self.theta)
@@ -277,7 +339,8 @@ class Simulations:
     def __getitem__(self, index):
         theta = self.theta[index]
         return Simulations(theta, self.moments[index], self.moment_names, self.param_names,
-                           self.seconds * len(theta) / max(len(self), 1))
+                           self.seconds * len(theta) / max(len(self), 1),
+                           None if self.units is None else self.units[index])
 
     def to_frame(self):
         """One row per simulated dataset: parameters followed by moments."""
@@ -287,12 +350,13 @@ class Simulations:
     def save(self, path):
         """Save to a ``.npz`` file."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
+        extra = {} if self.units is None else {"units": self.units}
         np.savez(path, theta=self.theta, moments=self.moments, seconds=self.seconds,
-                 moment_names=np.array(self.moment_names), param_names=np.array(self.param_names))
+                 moment_names=np.array(self.moment_names), param_names=np.array(self.param_names), **extra)
 
     @classmethod
     def load(cls, path):
         """Load pairs saved with :meth:`save`."""
         with np.load(path) as f:
             return cls(f["theta"], f["moments"], f["moment_names"].tolist(),
-                       f["param_names"].tolist(), float(f["seconds"]))
+                       f["param_names"].tolist(), float(f["seconds"]), f.get("units"))

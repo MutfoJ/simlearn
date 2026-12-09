@@ -20,6 +20,7 @@ from scipy.stats import norm
 from .backend import Timer, derive_seed
 from .benchmarks import resolve
 from .estimator import Estimator
+from .learners import uses_units
 from .model import _simulate_chunks, resolve_chunk
 
 
@@ -28,54 +29,94 @@ class Report:
     """Results of :func:`evaluate` / :func:`compare`.
 
     * ``metrics``: one row per estimator × parameter (plus ``"average"``) with
-      rmse, nrmse (RMSE / prior width), mae, bias, sd, r2, the benchmark's rmse,
-      rmse_ratio (< 1 beats the benchmark) and, with standard errors,
-      coverage and mean interval width;
+      nrmse (RMSE / prior width), rmse and its Monte Carlo standard error
+      ``rmse_se``, mae, bias (± ``bias_se``), sd, r2, the benchmark's rmse,
+      rmse_ratio (< 1 beats the benchmark), the learner's validation RMSE
+      ``val_rmse`` and ``rmse_vs_val`` (the error here ÷ its average error over
+      the prior box: > 1 means this truth is harder than average), and, with
+      standard errors, coverage (± ``coverage_se``) and mean interval width. The
+      ``"average"`` row also has ``euclidean_rmse`` = √(Σ rmse²);
     * ``predictions``: one row per estimator × dataset × parameter;
     * ``timings``: seconds per estimator for simulate / tune / train /
       uncertainty, per-dataset prediction and benchmark cost, and the number of
-      datasets after which training pays off against the benchmark.
+      datasets after which training pays off against the benchmark;
+    * ``refinement`` (with ``evaluate(refine=...)``): one row per estimator ×
+      dataset × round × parameter: estimate, truth, box and whether the box
+      contains the truth. :meth:`refinement_table` summarizes it.
     """
 
     metrics: pd.DataFrame
     predictions: pd.DataFrame
     timings: pd.DataFrame
     config: dict = field(default_factory=dict)
+    refinement: pd.DataFrame | None = None
 
     def table(self, parameter="average", columns=("nrmse", "rmse", "bias", "r2", "rmse_ratio", "coverage")):
         """Compact view of the metrics for one parameter (default: the average)."""
         rows = self.metrics[self.metrics["parameter"] == parameter].set_index("estimator")
         return rows[[c for c in columns if c in rows and rows[c].notna().any()]]
 
+    def refinement_table(self):
+        """Per estimator and round: the average nRMSE over the refined datasets, the
+        share of datasets whose box contained the whole truth, and seconds per dataset."""
+        if self.refinement is None:
+            raise ValueError("No refinement in this report: evaluate(..., refine=True)")
+        r = self.refinement.assign(sq=lambda d: (d["estimate"] - d["truth"]) ** 2)
+        per = r.groupby(["estimator", "round", "parameter"], sort=False).agg(
+            mse=("sq", "mean"), width=("prior_width", "first")).reset_index()
+        per["nrmse"] = np.sqrt(per["mse"]) / per["width"]
+        out = per.groupby(["estimator", "round"], sort=False)["nrmse"].mean().to_frame()
+        datasets = r.groupby(["estimator", "round", "dataset"], sort=False).agg(
+            inside=("inside", "all"), seconds=("seconds", "first"))
+        out["box_coverage"] = datasets.groupby(["estimator", "round"], sort=False)["inside"].mean()
+        out["seconds"] = datasets.groupby(["estimator", "round"], sort=False)["seconds"].mean()
+        out["datasets"] = datasets.groupby(["estimator", "round"], sort=False).size()
+        return out
+
     @classmethod
     def concat(cls, reports, labels=None):
         """Stack several reports (e.g. one per model). ``labels`` are prefixed to the
         estimator names to keep them distinct (e.g. one label per SE method)."""
-        reports, frames = list(reports), {"metrics": [], "predictions": [], "timings": []}
+        reports, frames = list(reports), {"metrics": [], "predictions": [], "timings": [], "refinement": []}
         for i, report in enumerate(reports):
             for name, store in frames.items():
-                frame = getattr(report, name).copy()
+                frame = getattr(report, name)
+                if frame is None:
+                    continue
+                frame = frame.copy()
                 if labels is not None:
                     frame["estimator"] = f"{labels[i]} | " + frame["estimator"].astype(str)
                 store.append(frame)
-        return cls(*(pd.concat(store, ignore_index=True) for store in frames.values()),
-                   {**reports[0].config, "kind": "combined"})
+        stacked = {name: pd.concat(store, ignore_index=True) if store else None for name, store in frames.items()}
+        return cls(stacked["metrics"], stacked["predictions"], stacked["timings"],
+                   {**reports[0].config, "kind": "combined"}, stacked["refinement"])
 
     def save(self, directory):
-        """Write metrics, predictions and timings as CSV plus the configuration as JSON."""
+        """Write metrics, predictions, timings (and refinement) as CSV plus the configuration as JSON."""
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        for name in ("metrics", "predictions", "timings"):
-            getattr(self, name).to_csv(directory / f"{name}.csv", index=False)
+        for name in ("metrics", "predictions", "timings", "refinement"):
+            if getattr(self, name) is not None:
+                getattr(self, name).to_csv(directory / f"{name}.csv", index=False)
         (directory / "config.json").write_text(json.dumps(self.config, indent=2, default=str))
         return directory
+
+    @classmethod
+    def load(cls, directory):
+        """Read a report written by :meth:`save`."""
+        directory = Path(directory)
+        frames = {name: pd.read_csv(directory / f"{name}.csv") if (directory / f"{name}.csv").exists() else None
+                  for name in ("metrics", "predictions", "timings", "refinement")}
+        config = json.loads((directory / "config.json").read_text())
+        return cls(frames["metrics"], frames["predictions"], frames["timings"], config, frames["refinement"])
 
     def __repr__(self):
         return f"Report({self.config.get('kind', '')})\n{self.table().round(4).to_string()}"
 
 
 def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark_options=None,
-             se=None, level=0.95, B=100, simulator=None, n_jobs="auto", chunk="auto", info=None):
+             se=None, level=0.95, B=100, simulator=None, refine=None, n_refine=10, n_jobs="auto", chunk="auto",
+             info=None):
     """Evaluate one or several fitted estimators on ``n`` fresh datasets.
 
     Parameters
@@ -89,6 +130,11 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
         Also compute standard errors and report interval coverage.
     simulator : Model
         Generate evaluation data with a different model (misspecification checks).
+    refine : None, True or dict
+        Also refine the first ``n_refine`` datasets, each on its own box (see
+        :func:`simlearn.refine`; a dict passes options, e.g. ``{"rounds": 3,
+        "box": "rmse"}``). Results in ``report.refinement`` and
+        ``report.refinement_table()``. Each refined dataset costs a training.
     n_jobs : "auto" or int
         CPU processes for simulation and benchmark; ``"auto"`` goes parallel only
         when the work is slow (e.g. a per-dataset MLE or SMM benchmark).
@@ -114,19 +160,23 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
         # of the models, spread over the cores, than one after another on the GPU. The evaluation
         # datasets are few, so simulating them on the CPU is cheap; the estimators still use the GPU.
         run_simulator, run_models = simulator.to("cpu"), [m.to("cpu") for m in models]
-    outputs = _simulate_chunks(run_simulator, theta, derive_seed(seed, 91), chunk, n_jobs, run_models, bench)
+    need_units = any(e.uses_units for e in ests.values())
+    outputs = _simulate_chunks(run_simulator, theta, derive_seed(seed, 91), chunk, n_jobs, run_models, bench,
+                               units=need_units)
     moments, reference, bench_seconds = {}, {}, {}
     for i, m in enumerate(models):
         moments[id(m)] = np.concatenate([out[0][i] for out in outputs])
         reference[id(m)] = np.concatenate([out[2][i] for out in outputs]) if bench else np.full(theta.shape, np.nan)
         bench_seconds[id(m)] = sum(out[3][i] for out in outputs) if bench else np.nan  # single-core cost
+    units = np.concatenate([out[4] for out in outputs]) if need_units else None
 
     z = norm.ppf(0.5 + level / 2)
-    metrics, predictions, timings = [], [], []
+    metrics, predictions, timings, refined = [], [], [], []
     for label, est in ests.items():
+        inputs = units if est.uses_units else moments[id(est.model)]
         with Timer(est.device) as t:
-            X = est._X(moments[id(est.model)])
-            point = est.model.from_unit(est._unit(X))
+            X = est._X(inputs)
+            point = est._point(X)
         predict_seconds = t.seconds
         sd = np.full(point.shape, np.nan)
         if se == "posterior":
@@ -143,20 +193,45 @@ def evaluate(estimators, n=500, *, truth=None, seed=0, benchmark=None, benchmark
             lo = hi = np.full(point.shape, np.nan)
         tags = {"estimator": label, **_info(est, (info or {}).get(label))}
         ref = reference[id(est.model)]
-        metrics.append(_metrics(tags, simulator, theta, point, ref, lo, hi, truth is None))
+        val_rmse = np.asarray(getattr(est, "val_rmse_", np.full(theta.shape[1], np.nan)), dtype=float)
+        metrics.append(_metrics(tags, simulator, theta, point, ref, lo, hi, truth is None, val_rmse))
         predictions.append(_predictions(tags, simulator, theta, point, ref, sd, lo, hi))
         timings.append(_timings(tags, est, predict_seconds, bench_seconds[id(est.model)], n))
+        if refine:
+            refined.append(_refinements(tags, est, inputs, theta, simulator, min(n_refine, n),
+                                        {} if refine is True else dict(refine), derive_seed(seed, 94)))
 
     config = {"kind": "test set" if truth is None else "monte carlo", "n": n, "seed": seed,
               "truth": None if truth is None else simulator.theta(truth).tolist(),
-              "benchmark": str(benchmark), "se": se, "level": level, "simulator": type(simulator).__name__}
+              "benchmark": str(benchmark), "se": se, "level": level, "simulator": type(simulator).__name__,
+              "refine": None if not refine else ({} if refine is True else dict(refine)),
+              "n_refine": min(n_refine, n) if refine else 0}
     return Report(pd.concat(metrics, ignore_index=True), pd.concat(predictions, ignore_index=True),
-                  pd.DataFrame(timings), config)
+                  pd.DataFrame(timings), config, pd.concat(refined, ignore_index=True) if refined else None)
+
+
+def _refinements(tags, est, inputs, theta, model, n_refine, options, seed):
+    """Refine each of the first ``n_refine`` datasets on its own box; one row per
+    dataset × round × parameter."""
+    from .refine import refine
+
+    frames = []
+    for i in range(n_refine):
+        result = refine(est, inputs[i:i + 1], seed=derive_seed(seed, i), **options)
+        rows = result.rounds.copy()
+        truth = dict(zip(model.param_names, theta[i], strict=True))
+        rows["truth"] = rows["parameter"].map(truth)
+        rows["inside"] = (rows["lower"] <= rows["truth"]) & (rows["truth"] <= rows["upper"])
+        rows["prior_width"] = rows["parameter"].map(dict(zip(model.param_names, model.width, strict=True)))
+        rows.insert(0, "dataset", i)
+        frames.append(rows)
+    out = pd.concat(frames, ignore_index=True)
+    return pd.concat([pd.DataFrame([tags] * len(out)), out], axis=1)
 
 
 def compare(model, learners=("nn", "rf", "xgb", "ridge"), L=(1000, 5000), *, n=500, truth=None,
-            benchmark=None, benchmark_options=None, params=None, tune=None, se=None, seed=0,
-            n_jobs="auto", chunk="auto", device="auto"):
+            benchmark=None, benchmark_options=None, params=None, tune=None, se=None, refine=None, n_refine=10,
+            seed=0, n_jobs="auto", chunk="auto", device="auto"):
     """Train every learner at every budget ``L`` on shared simulations and evaluate
     them all on the same test datasets.
 
@@ -168,8 +243,9 @@ def compare(model, learners=("nn", "rf", "xgb", "ridge"), L=(1000, 5000), *, n=5
     variants = model if isinstance(model, dict) else {type(model).__name__: model}
     budgets = sorted(set(np.atleast_1d(L).tolist()))
     ests, info = {}, {}
+    units = any(uses_units(learner) for learner in learners)
     for vlabel, variant in variants.items():
-        sims = variant.simulate_moments(budgets[-1], seed, chunk=chunk, n_jobs=n_jobs)
+        sims = variant.simulate_moments(budgets[-1], seed, chunk=chunk, n_jobs=n_jobs, units=units)
         for learner in learners:
             name = learner if isinstance(learner, str) else type(learner).__name__
             for budget in budgets:
@@ -179,7 +255,7 @@ def compare(model, learners=("nn", "rf", "xgb", "ridge"), L=(1000, 5000), *, n=5
                 info[label] = {"model": vlabel, "learner": name, "L": budget}
     report = evaluate(ests, n, truth=truth, seed=seed + 1, benchmark=benchmark,
                       benchmark_options=benchmark_options, se=se, simulator=next(iter(variants.values())),
-                      n_jobs=n_jobs, info=info)
+                      refine=refine, n_refine=n_refine, n_jobs=n_jobs, info=info)
     report.config.update(kind="comparison", learners=[str(x) for x in learners], L=budgets,
                          models=list(variants))
     return report
@@ -194,8 +270,10 @@ def permutation_importance(est, n=1000, seed=0, repeats=3, groups=None, by_param
     so that near-duplicate moments do not hide each other's importance. Moments in
     no group keep their own row. ``by_parameter=True`` adds one column per parameter
     next to the average ``mse_increase``."""
+    if est.uses_units:
+        raise ValueError("permutation_importance permutes moments; the set network learns its own")
     sims = est.model.simulate_moments(n, derive_seed(seed, 93))
-    X, Y = est._X(sims.moments), est.model.to_unit(sims.theta)
+    X, Y = est._X(sims.moments), est._to_unit(sims.theta)
     names, params = est.moment_names_, est.model.param_names
     blocks = {}
     for label, prefixes in (groups or {}).items():
@@ -236,24 +314,35 @@ def _info(est, extra):
     return {"model": type(est.model).__name__, "learner": name, "L": est.n_train_, **(extra or {})}
 
 
-def _metrics(tags, model, theta, point, reference, lo, hi, test_set):
-    err, width = point - theta, model.width
+def _metrics(tags, model, theta, point, reference, lo, hi, test_set, val_rmse):
+    err, width, n = point - theta, model.width, len(theta)
+    sq = err ** 2
+    rmse = np.sqrt(sq.mean(0))
+    nan = np.full(len(width), np.nan)
+    covered = ((lo <= theta) & (theta <= hi)).mean(0) if np.isfinite(lo).all() else nan
     rows = {
-        "rmse": np.sqrt((err ** 2).mean(0)), "mae": np.abs(err).mean(0), "bias": err.mean(0),
-        "sd": point.std(0, ddof=1),
-        "r2": 1 - (err ** 2).mean(0) / ((theta - (model.lower + model.upper) / 2) ** 2).mean(0)
-        if test_set else np.full(len(width), np.nan),
+        "rmse": rmse,
+        # Monte Carlo standard errors: how precisely n datasets pin each metric down (delta method for the RMSE).
+        "rmse_se": sq.std(0, ddof=1) / np.sqrt(n) / (2 * np.maximum(rmse, 1e-300)) if n > 1 else nan,
+        "mae": np.abs(err).mean(0), "bias": err.mean(0),
+        "bias_se": err.std(0, ddof=1) / np.sqrt(n) if n > 1 else nan,
+        "sd": point.std(0, ddof=1) if n > 1 else nan,
+        "r2": 1 - sq.mean(0) / ((theta - (model.lower + model.upper) / 2) ** 2).mean(0) if test_set else nan,
         "benchmark_rmse": np.sqrt(((reference - theta) ** 2).mean(0)),
-        "coverage": ((lo <= theta) & (theta <= hi)).mean(0) if np.isfinite(lo).all() else np.full(len(width), np.nan),
+        "coverage": covered, "coverage_se": np.sqrt(covered * (1 - covered) / n),
         "width": (hi - lo).mean(0),
+        "val_rmse": val_rmse,
     }
     rows["nrmse"] = rows["rmse"] / width
     rows["rmse_ratio"] = rows["rmse"] / rows["benchmark_rmse"]
+    rows["rmse_vs_val"] = rows["rmse"] / val_rmse
     frame = pd.DataFrame(rows, index=model.param_names)
     frame.loc["average"] = frame.mean()
+    frame["euclidean_rmse"] = np.nan
+    frame.loc["average", "euclidean_rmse"] = np.sqrt((rmse ** 2).sum())
     frame = frame.rename_axis("parameter").reset_index()
-    order = ["parameter", "nrmse", "rmse", "mae", "bias", "sd", "r2", "benchmark_rmse", "rmse_ratio",
-             "coverage", "width"]
+    order = ["parameter", "nrmse", "rmse", "rmse_se", "mae", "bias", "bias_se", "sd", "r2", "benchmark_rmse",
+             "rmse_ratio", "coverage", "coverage_se", "width", "val_rmse", "rmse_vs_val", "euclidean_rmse"]
     return pd.concat([pd.DataFrame([tags] * len(frame)), frame[order]], axis=1)
 
 

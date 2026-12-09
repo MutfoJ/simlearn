@@ -16,3 +16,6 @@ sim_cache/
 *.pkl
 *.html
 *_files/
+site/
+fit_cache/
+.vercel/

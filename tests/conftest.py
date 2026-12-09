@@ -18,6 +18,9 @@ class Normal(sl.Model):
     def moments(self, data, M):
         M.mean(data["y"], "y").var(data["y"], "y")
 
+    def units(self, data):                     # every observation is a unit with one number
+        return data["y"][..., None]
+
 
 @pytest.fixture
 def model():

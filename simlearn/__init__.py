@@ -1,7 +1,8 @@
 """simlearn: simulation-based learned estimation of structural models.
 
-Draw parameters from a prior box, simulate datasets, summarize them by moments,
-and train any regressor to map moments to parameters (Wei & Jiang, 2025).
+Draw parameters from a prior box, simulate datasets, summarize them by moments
+(or let a set network learn its own), and train any regressor to map them back
+to parameters (Wei & Jiang, 2025).
 
 >>> import simlearn as sl
 >>> from simlearn.models import Probit
@@ -11,6 +12,7 @@ and train any regressor to map moments to parameters (Wei & Jiang, 2025).
 """
 
 from . import plots
+from ._version import __version__
 from .backend import RNG, get_device
 from .benchmarks import prior_mean, smm
 from .estimator import Estimator
@@ -18,9 +20,9 @@ from .evaluate import Report, compare, evaluate, permutation_importance
 from .learners import LEARNERS, SklearnLearner, register
 from .model import Model, Simulations
 from .moments import MomentBuilder
+from .refine import Refinement, refine
 from .tuning import tune
 
-__version__ = "0.3.2"
-__all__ = ["Estimator", "LEARNERS", "Model", "MomentBuilder", "RNG", "Report", "Simulations",
-           "SklearnLearner", "compare", "evaluate", "get_device", "permutation_importance", "plots",
-           "prior_mean", "register", "smm", "tune"]
+__all__ = ["Estimator", "LEARNERS", "Model", "MomentBuilder", "RNG", "Refinement", "Report", "Simulations",
+           "SklearnLearner", "__version__", "compare", "evaluate", "get_device", "permutation_importance", "plots",
+           "prior_mean", "refine", "register", "smm", "tune"]

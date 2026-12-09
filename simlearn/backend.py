@@ -7,10 +7,18 @@ import torch
 from joblib import Parallel, cpu_count, delayed
 
 
-def get_device(device="auto"):
-    """Return a torch device; "auto" picks CUDA when it is available."""
+def get_device(device="auto", mps=False):
+    """Return a torch device; "auto" picks CUDA when it is available.
+
+    ``mps=True`` also lets "auto" pick an Apple-silicon GPU. Learners use it;
+    simulation does not, because some simulators use operations MPS lacks.
+    """
     if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if mps and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
     device = torch.device(device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but is not available")

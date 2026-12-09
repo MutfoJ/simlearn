@@ -102,6 +102,18 @@ def coverage(report, ax=None):
     return ax
 
 
+def refinement(report, ax=None):
+    """Average nRMSE by refinement round, one line per estimator (from
+    ``evaluate(..., refine=True)``)."""
+    ax = _ax(ax)
+    table = report.refinement_table().reset_index()
+    for label, group in table.groupby("estimator", sort=False):
+        ax.plot(group["round"], group["nrmse"], "o-", label=label)
+    ax.set(xlabel="round", ylabel="nrmse", xticks=sorted(table["round"].unique()))
+    ax.legend()
+    return ax
+
+
 def loss_curve(estimator, ax=None):
     """Training and validation loss of a neural-network learner."""
     ax = _ax(ax)
